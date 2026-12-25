@@ -2,7 +2,7 @@
 /// (GCounter, PNCounter, LWW-Register, OR-Set, RGA, MV-Register) with `pkg/verify`
 /// algebraic semilattice and convergence proofs. Zero `unsafe`, `caps: []`.
 Package {
-    name: "blood-crdt"
+    name: "crdt"
     version: "0.1.0"
     src: "src"
     caps: []

@@ -12,11 +12,11 @@ Pure-Blood state-based and delta-state Conflict-free Replicated Data Types (CRDT
 Requires **Blood `0.0.22`**:
 
 ```sh
-blood pkg add github:travisjeffery/blood-crdt@v0.1.0
+blood pkg add github:travisjeffery/blood-crdt@v0.1.0 --name crdt
 blood pkg lock
 ```
 
-All library types live under `namespace crdt`. Because `blood-crdt` declares `caps: []`, no capability grants are required in your `package.blood`.
+All library types live under `namespace crdt` (the package name is `crdt` because Blood fetched package names use lowercase words without hyphens). Because `crdt` declares `caps: []`, no capability grants are required in your `package.blood`.
 
 ## Usage
 
@@ -129,8 +129,8 @@ Every CRDT exposes:
 
 ## Capabilities
 
-- **`blood-crdt` (`package.blood`):** `caps: []`, `test_caps: []`, zero `unsafe`, zero FFI. Callers supply replica IDs, timestamps, and unique dots explicitly.
-- **`blood-crdt-examples` (`examples/package.blood`):** `caps: [.Stdio]` solely to print the example summary.
+- **`crdt` (`package.blood`):** `caps: []`, `test_caps: []`, zero `unsafe`, zero FFI. Callers supply replica IDs, timestamps, and unique dots explicitly.
+- **`crdt.examples` (`examples/package.blood`):** `caps: [.Stdio]` solely to print the example summary.
 
 ## Verification & Testing
 
