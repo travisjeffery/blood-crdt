@@ -1,0 +1,267 @@
+/// State-based and delta-state Last-Writer-Wins Register (`LwwRegister<T>`).
+///
+/// Concurrent writes are resolved deterministically by comparing `(timestamp, replica)` (higher
+/// wins), with a final deterministic tie-break on `value` (`T: std.Ord`) so that semilattice
+/// commutativity, associativity, and idempotence hold unconditionally even if two distinct
+/// values ever share an identical `(timestamp, replica)`.
+namespace crdt
+
+/// Plain-data snapshot of a populated [[LwwRegister]] entry.
+@derive(Eq, Ord, Hash, Show)
+pub struct LwwEntry<T> {
+    pub stamp: LwwStamp,
+    pub value: T,
+}
+
+/// A Last-Writer-Wins register storing an optional timestamped value.
+///
+/// An unset register (`.None`) is the bottom element of the semilattice.
+@derive(Eq, Show)
+pub struct LwwRegister<T> {
+    priv entry: Option<LwwEntry<T>>,
+}
+
+/// A delta for [[LwwRegister]], carrying at most one winning write (or empty when a local write
+/// was superseded by an already-newer timestamp).
+@derive(Eq, Show)
+pub struct LwwRegisterDelta<T> {
+    priv entry: Option<LwwEntry<T>>,
+}
+
+/// Creates an empty [[LwwRegister]] (bottom element of the semilattice).
+pub fn LwwRegister.new<T>() -> LwwRegister<T> {
+    LwwRegister { entry: .None }
+}
+
+/// Creates a [[LwwRegister]] initialized with `value` at `(timestamp, replica)`.
+///
+/// Fails with [[Error.EmptyReplica]] if `replica` is empty.
+pub fn LwwRegister.with_value<T>(
+    move value: T,
+    timestamp: u64,
+    replica: str,
+) -> LwwRegister<T> fails { Error } {
+    let stamp = LwwStamp.new(timestamp, replica)?
+    LwwRegister { entry: .Some(LwwEntry { stamp, value }) }
+}
+
+/// Reconstructs a [[LwwRegister]] from a plain-data optional [[LwwEntry]].
+pub fn LwwRegister.from_entry<T>(move entry: Option<LwwEntry<T>>) -> LwwRegister<T> fails { Error } {
+    match move entry {
+        .Some(e) => {
+            validate_replica(e.stamp.replica)?
+            LwwRegister { entry: .Some(e) }
+        },
+        .None => LwwRegister.new<T>(),
+    }
+}
+
+/// Returns `true` if no value has been written to this register yet.
+pub fn LwwRegister.is_empty<T>(r: LwwRegister<T>) -> bool {
+    r.entry.is_none()
+}
+
+/// Returns a read view of the current entry (`stamp` + `value`), or `.None` if empty.
+pub fn LwwRegister.entry<T>(r: LwwRegister<T>) -> Option<view LwwEntry<T>> {
+    match r.entry {
+        .Some(e) => .Some(e),
+        .None => .None,
+    }
+}
+
+/// Returns a read view of the current value, or `.None` if empty.
+pub fn LwwRegister.value<T>(r: LwwRegister<T>) -> Option<view T> {
+    match r.entry {
+        .Some(e) => .Some(e.value),
+        .None => .None,
+    }
+}
+
+/// Returns an owned clone of the current value, or `.None` if empty.
+pub fn LwwRegister.value_cloned<T: std.Clone + Storable>(r: LwwRegister<T>) -> Option<T> {
+    match r.entry {
+        .Some(e) => .Some(e.value.clone()),
+        .None => .None,
+    }
+}
+
+/// Returns a read view of the winning [[LwwStamp]], or `.None` if empty.
+pub fn LwwRegister.stamp<T>(r: LwwRegister<T>) -> Option<view LwwStamp> {
+    match r.entry {
+        .Some(e) => .Some(e.stamp),
+        .None => .None,
+    }
+}
+
+/// Writes `value` at `(timestamp, replica)`.
+///
+/// If the new entry beats the current entry under LWW ordering, updates `r` in place and returns
+/// a [[LwwRegisterDelta]] carrying the winning entry; otherwise leaves `r` unchanged and returns
+/// an empty delta. Fails with [[Error.EmptyReplica]] if `replica` is empty.
+pub fn LwwRegister.set<T: std.Ord + std.Clone + Storable>(
+    mut r: LwwRegister<T>,
+    move value: T,
+    timestamp: u64,
+    replica: str,
+) -> LwwRegisterDelta<T> fails { Error } {
+    let stamp = LwwStamp.new(timestamp, replica)?
+    let cand = LwwEntry { stamp, value }
+    let wins: bool = match r.entry {
+        .None => true,
+        .Some(cur) => lww_entry_gt(cand, cur),
+    }
+    if wins {
+        let delta = LwwRegisterDelta { entry: .Some(cand.clone()) }
+        r.entry = .Some(cand)
+        delta
+    } else {
+        LwwRegisterDelta.new<T>()
+    }
+}
+
+/// Merges `other` into `r` in place, keeping the winning entry under LWW ordering.
+pub fn LwwRegister.merge<T: std.Ord + std.Clone + Storable>(mut r: LwwRegister<T>, other: LwwRegister<T>) {
+    r.entry = lww_join_entries(r.entry, other.entry)
+}
+
+/// Merges a [[LwwRegisterDelta]] into `r` in place.
+pub fn LwwRegister.merge_delta<T: std.Ord + std.Clone + Storable>(
+    mut r: LwwRegister<T>,
+    delta: LwwRegisterDelta<T>,
+) {
+    r.entry = lww_join_entries(r.entry, delta.entry)
+}
+
+/// Returns the join of `a` and `b`.
+pub fn LwwRegister.joined<T: std.Ord + std.Clone + Storable>(
+    a: LwwRegister<T>,
+    b: LwwRegister<T>,
+) -> LwwRegister<T> {
+    LwwRegister { entry: lww_join_entries(a.entry, b.entry) }
+}
+
+/// Returns `true` iff `a <= b` in the LWW semilattice order.
+pub fn LwwRegister.leq<T: std.Ord>(a: LwwRegister<T>, b: LwwRegister<T>) -> bool {
+    lww_entries_leq(a.entry, b.entry)
+}
+
+/// Converts this register into a [[LwwRegisterDelta]] for full-state sync.
+pub fn LwwRegister.to_delta<T: std.Clone + Storable>(r: LwwRegister<T>) -> LwwRegisterDelta<T> {
+    LwwRegisterDelta { entry: r.entry.clone() }
+}
+
+impl<T: std.Ord + std.Clone + Storable> JoinSemilattice for LwwRegister<T> {
+    fn join(a: Self, b: Self) -> Self {
+        LwwRegister.joined(a, b)
+    }
+
+    fn leq(a: Self, b: Self) -> bool {
+        LwwRegister.leq(a, b)
+    }
+}
+
+/// Creates an empty [[LwwRegisterDelta]].
+pub fn LwwRegisterDelta.new<T>() -> LwwRegisterDelta<T> {
+    LwwRegisterDelta { entry: .None }
+}
+
+/// Reconstructs a [[LwwRegisterDelta]] from a plain-data optional [[LwwEntry]].
+pub fn LwwRegisterDelta.from_entry<T>(
+    move entry: Option<LwwEntry<T>>,
+) -> LwwRegisterDelta<T> fails { Error } {
+    let r = LwwRegister.from_entry(move entry)?
+    LwwRegisterDelta { entry: r.entry }
+}
+
+/// Returns a read view of the delta's optional entry.
+pub fn LwwRegisterDelta.entry<T>(d: LwwRegisterDelta<T>) -> Option<view LwwEntry<T>> {
+    match d.entry {
+        .Some(e) => .Some(e),
+        .None => .None,
+    }
+}
+
+/// Returns `true` if this delta carries no write.
+pub fn LwwRegisterDelta.is_empty<T>(d: LwwRegisterDelta<T>) -> bool {
+    d.entry.is_none()
+}
+
+/// Composes `other` into `d` in place.
+pub fn LwwRegisterDelta.merge<T: std.Ord + std.Clone + Storable>(
+    mut d: LwwRegisterDelta<T>,
+    other: LwwRegisterDelta<T>,
+) {
+    d.entry = lww_join_entries(d.entry, other.entry)
+}
+
+/// Returns the join of two [[LwwRegisterDelta]] values.
+pub fn LwwRegisterDelta.joined<T: std.Ord + std.Clone + Storable>(
+    a: LwwRegisterDelta<T>,
+    b: LwwRegisterDelta<T>,
+) -> LwwRegisterDelta<T> {
+    LwwRegisterDelta { entry: lww_join_entries(a.entry, b.entry) }
+}
+
+/// Returns `true` iff `a <= b` in the delta semilattice order.
+pub fn LwwRegisterDelta.leq<T: std.Ord>(a: LwwRegisterDelta<T>, b: LwwRegisterDelta<T>) -> bool {
+    lww_entries_leq(a.entry, b.entry)
+}
+
+impl<T: std.Ord + std.Clone + Storable> JoinSemilattice for LwwRegisterDelta<T> {
+    fn join(a: Self, b: Self) -> Self {
+        LwwRegisterDelta.joined(a, b)
+    }
+
+    fn leq(a: Self, b: Self) -> bool {
+        LwwRegisterDelta.leq(a, b)
+    }
+}
+
+priv fn lww_entry_cmp<T: std.Ord>(a: LwwEntry<T>, b: LwwEntry<T>) -> Ordering {
+    let sc = a.stamp.cmp(b.stamp)
+    if sc is .Equal {
+        a.value.cmp(b.value)
+    } else {
+        sc
+    }
+}
+
+priv fn lww_entry_gt<T: std.Ord>(a: LwwEntry<T>, b: LwwEntry<T>) -> bool {
+    lww_entry_cmp(a, b) is .Greater
+}
+
+priv fn lww_join_entries_owned<T: std.Ord>(
+    move a: Option<LwwEntry<T>>,
+    move b: Option<LwwEntry<T>>,
+) -> Option<LwwEntry<T>> {
+    match move a {
+        .None => b,
+        .Some(ae) => match move b {
+            .None => .Some(ae),
+            .Some(be) => {
+                if lww_entry_gt(be, ae) {
+                    .Some(be)
+                } else {
+                    .Some(ae)
+                }
+            },
+        },
+    }
+}
+
+priv fn lww_join_entries<T: std.Ord + std.Clone + Storable>(
+    a: Option<LwwEntry<T>>,
+    b: Option<LwwEntry<T>>,
+) -> Option<LwwEntry<T>> {
+    lww_join_entries_owned(a.clone(), b.clone())
+}
+
+priv fn lww_entries_leq<T: std.Ord>(a: Option<LwwEntry<T>>, b: Option<LwwEntry<T>>) -> bool {
+    match a {
+        .None => true,
+        .Some(ae) => match b {
+            .None => false,
+            .Some(be) => !(lww_entry_gt(ae, be)),
+        },
+    }
+}

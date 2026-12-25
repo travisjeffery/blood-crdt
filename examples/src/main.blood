@@ -1,0 +1,72 @@
+/// Runnable examples demonstrating every CRDT in `blood-crdt`.
+namespace crdt_examples
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, crdt.Error } {
+    // 1. GCounter with delta replication
+    let a = crdt.GCounter.new()
+    let b = crdt.GCounter.new()
+    let d1 = a.increment("node-a", 3)?
+    let d2 = b.increment("node-b", 5)?
+    a.merge_delta(d2)
+    b.merge_delta(d1)
+    let g_val = a.value()?
+    assert g_val == 8 && a == b
+
+    // 2. PNCounter with concurrent increments and decrements
+    let pn_a = crdt.PNCounter.new()
+    let pn_b = crdt.PNCounter.new()
+    let pn_d1 = pn_a.increment("node-a", 10)?
+    let pn_d2 = pn_b.decrement("node-b", 4)?
+    pn_a.merge_delta(pn_d2)
+    pn_b.merge_delta(pn_d1)
+    let pn_val = pn_a.value()?
+    assert pn_val == 6 && pn_a == pn_b
+
+    // 3. LWW-Register with timestamp and replica tie-break
+    let reg_a = crdt.LwwRegister.new<str>()
+    let reg_b = crdt.LwwRegister.new<str>()
+    let rd1 = reg_a.set("alpha", 100, "node-a")?
+    let rd2 = reg_b.set("beta", 100, "node-b")?
+    reg_a.merge_delta(rd2)
+    reg_b.merge_delta(rd1)
+    assert reg_a == reg_b
+    let winner = reg_a.value_cloned() ?? ""
+    assert winner == "beta"
+
+    // 4. OR-Set with concurrent remove and re-add (add-wins)
+    let set_a = crdt.OrSet.new<str>()
+    let set_b = crdt.OrSet.new<str>()
+    let add_milk = set_a.add("milk", crdt.Dot.new("node-a", 1)?)?
+    set_b.merge_delta(add_milk)
+    let rm_milk = set_a.remove("milk")
+    let readd_milk = set_b.add("milk", crdt.Dot.new("node-b", 1)?)?
+    set_a.merge_delta(readd_milk)
+    set_b.merge_delta(rm_milk)
+    assert set_a == set_b && set_a.contains("milk")
+
+    // 5. RGA collaborative text with concurrent inserts at the same position
+    let doc_a = crdt.Rga.new<str>()
+    let doc_b = crdt.Rga.new<str>()
+    let ins_h = doc_a.insert_at(0, "H", crdt.LamportId.new(1, "a")?)?
+    let ins_i = doc_a.insert_at(1, "i", crdt.LamportId.new(2, "a")?)?
+    doc_b.merge_delta(ins_h)
+    doc_b.merge_delta(ins_i)
+    let bang_a = doc_a.insert_at(2, "!", crdt.LamportId.new(3, "a")?)?
+    let q_b = doc_b.insert_at(2, "?", crdt.LamportId.new(3, "b")?)?
+    doc_a.merge_delta(q_b)
+    doc_b.merge_delta(bang_a)
+    let text_a = crdt.rga_join_str(doc_a)
+    let text_b = crdt.rga_join_str(doc_b)
+    assert doc_a == doc_b && text_a == text_b && text_a == "Hi?!"
+
+    // 6. MV-Register preserving concurrent sibling writes
+    let mv_a = crdt.MvRegister.new<str>()
+    let mv_b = crdt.MvRegister.new<str>()
+    let mvd1 = mv_a.set("node-a", "red")?
+    let mvd2 = mv_b.set("node-b", "blue")?
+    mv_a.merge_delta(mvd2)
+    mv_b.merge_delta(mvd1)
+    assert mv_a == mv_b && mv_a.len() == 2
+
+    std.sys.Stdio.write_out("blood-crdt examples passed: GCounter=$g_val, PNCounter=$pn_val, LWW=$winner, RGA=$text_a\n")?
+}

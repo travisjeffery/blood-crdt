@@ -1,0 +1,5 @@
+/// `blood-crdt` workspace: pure-Blood CRDT library with `pkg/verify` algebraic proofs.
+Workspace {
+    toolchain: "0.0.22"
+    members: [".", "examples"]
+}

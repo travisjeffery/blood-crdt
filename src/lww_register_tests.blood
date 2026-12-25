@@ -1,0 +1,72 @@
+/// Unit and edge-case tests for [[LwwRegister]] and [[LwwRegisterDelta]].
+namespace crdt
+
+test "LwwRegister basic set, stale rejection, and timestamp ordering" {
+    let r = LwwRegister.new<str>()
+    assert r.is_empty()
+    assert r.value_cloned().is_none()
+    assert r.stamp().is_none()
+
+    let d1 = r.set("v1", 10, "a")?
+    assert !d1.is_empty()
+    assert r.value_cloned() == .Some("v1")
+
+    // Stale timestamp is ignored and produces an empty delta.
+    let stale = r.set("old", 5, "z")?
+    assert stale.is_empty()
+    assert r.value_cloned() == .Some("v1")
+
+    // Newer timestamp wins regardless of replica ID.
+    let d2 = r.set("v2", 11, "a")?
+    assert !d2.is_empty()
+    assert r.value_cloned() == .Some("v2")
+    assert LwwRegisterDelta.leq(d1, d2)
+}
+
+test "LwwRegister concurrent tie-break by replica ID and deterministic value fallback" {
+    // Same timestamp, different replicas: lexicographically higher replica wins.
+    let a = LwwRegister.with_value("from-a", 42, "node-a")?
+    let b = LwwRegister.with_value("from-b", 42, "node-b")?
+
+    let ab = LwwRegister.joined(a, b)
+    let ba = LwwRegister.joined(b, a)
+    assert ab == ba
+    assert ab.value_cloned() == .Some("from-b")
+    assert LwwRegister.leq(a, ab)
+    assert LwwRegister.leq(b, ab)
+
+    // Pathological duplicate (timestamp, replica) with distinct values still commutes!
+    let p1 = LwwRegister.with_value("alpha", 99, "same")?
+    let p2 = LwwRegister.with_value("zeta", 99, "same")?
+    assert LwwRegister.joined(p1, p2) == LwwRegister.joined(p2, p1)
+    assert LwwRegister.joined(p1, p2).value_cloned() == .Some("zeta")
+}
+
+test "LwwRegister delta convergence, snapshot round-trip, and validation" {
+    let r1 = LwwRegister.new<u64>()
+    let r2 = LwwRegister.new<u64>()
+
+    let d1 = r1.set(10, 1, "a")?
+    let d2 = r2.set(20, 2, "b")?
+    let d3 = r1.set(30, 3, "a")?
+
+    let merged_deltas = LwwRegisterDelta.joined(d2, LwwRegisterDelta.joined(d3, d1))
+    let peer = LwwRegister.new<u64>()
+    peer.merge_delta(merged_deltas)
+
+    let full = LwwRegister.joined(r1, r2)
+    assert peer == full
+    assert peer.value_cloned() == .Some(30)
+
+    // Snapshot round-trip
+    let snap = LwwEntry { stamp: LwwStamp.new(7, "n1")?, value: 123u64 }
+    let from_snap = LwwRegister.from_entry(.Some(snap.clone()))?
+    assert from_snap.value_cloned() == .Some(123u64)
+    let d_snap = LwwRegisterDelta.from_entry(.Some(snap))?
+    assert d_snap == from_snap.to_delta()
+
+    // Empty replica rejected
+    assert (try LwwRegister.with_value("x", 1, "")) == .Err(Error.EmptyReplica)
+    let r3 = LwwRegister.new<str>()
+    assert (try r3.set("x", 1, "")) == .Err(Error.EmptyReplica)
+}

@@ -1,0 +1,203 @@
+/// State-based and delta-state positive-negative counter (`PNCounter`).
+///
+/// Composes two [[GCounter]] instances — `pos` for increments and `neg` for decrements — so
+/// replicas can both increment and decrement concurrently while preserving join-semilattice
+/// convergence.
+namespace crdt
+
+/// A state-based counter supporting both increments and decrements across replicas.
+@derive(Eq, Show)
+pub struct PNCounter {
+    priv pos: GCounter,
+    priv neg: GCounter,
+}
+
+/// A minimal delta produced by local [[PNCounter]] increments or decrements.
+@derive(Eq, Show)
+pub struct PNCounterDelta {
+    priv pos: GCounterDelta,
+    priv neg: GCounterDelta,
+}
+
+/// Creates a zero-valued [[PNCounter]] (bottom element of the product semilattice).
+pub fn PNCounter.new() -> PNCounter {
+    PNCounter { pos: GCounter.new(), neg: GCounter.new() }
+}
+
+/// Constructs a [[PNCounter]] from its positive and negative [[GCounter]] components.
+pub fn PNCounter.from_parts(move pos: GCounter, move neg: GCounter) -> PNCounter {
+    PNCounter { pos, neg }
+}
+
+/// Reconstructs a [[PNCounter]] from plain-data positive and negative entry lists.
+pub fn PNCounter.from_entries(
+    pos_entries: Vec<GCounterEntry>,
+    neg_entries: Vec<GCounterEntry>,
+) -> PNCounter fails { Error } {
+    let pos = GCounter.from_entries(pos_entries)?
+    let neg = GCounter.from_entries(neg_entries)?
+    PNCounter { pos, neg }
+}
+
+/// Returns a read view of the positive [[GCounter]].
+pub fn PNCounter.pos(c: PNCounter) -> view GCounter {
+    c.pos
+}
+
+/// Returns a read view of the negative [[GCounter]].
+pub fn PNCounter.neg(c: PNCounter) -> view GCounter {
+    c.neg
+}
+
+/// Returns `true` if neither the positive nor negative counter has any non-zero replica slot.
+pub fn PNCounter.is_empty(c: PNCounter) -> bool {
+    c.pos.is_empty() && c.neg.is_empty()
+}
+
+/// Increments `replica`'s positive slot by `amount` and returns the minimal [[PNCounterDelta]].
+pub fn PNCounter.increment(mut c: PNCounter, replica: str, amount: u64) -> PNCounterDelta fails { Error } {
+    let d = c.pos.increment(replica, amount)?
+    PNCounterDelta { pos: d, neg: GCounterDelta.new() }
+}
+
+/// Decrements `replica`'s counter by advancing its negative slot by `amount`, returning the
+/// minimal [[PNCounterDelta]].
+pub fn PNCounter.decrement(mut c: PNCounter, replica: str, amount: u64) -> PNCounterDelta fails { Error } {
+    let d = c.neg.increment(replica, amount)?
+    PNCounterDelta { pos: GCounterDelta.new(), neg: d }
+}
+
+/// Increments `replica`'s counter by `1`.
+pub fn PNCounter.inc(mut c: PNCounter, replica: str) -> PNCounterDelta fails { Error } {
+    c.increment(replica, 1)?
+}
+
+/// Decrements `replica`'s counter by `1`.
+pub fn PNCounter.dec(mut c: PNCounter, replica: str) -> PNCounterDelta fails { Error } {
+    c.decrement(replica, 1)?
+}
+
+/// Returns the signed counter value `pos.value() - neg.value()`.
+///
+/// Fails with [[Error.Overflow]] if either half overflows `u64` or if the signed difference lies
+/// outside `i64.MIN..=i64.MAX`.
+pub fn PNCounter.value(c: PNCounter) -> i64 fails { Error } {
+    let p: u64 = c.pos.value()?
+    let n: u64 = c.neg.value()?
+    if p >= n {
+        let diff: u64 = p - n
+        if diff > 9_223_372_036_854_775_807u64 {
+            fail Error.Overflow
+        }
+        diff.to_i64()
+    } else {
+        let diff: u64 = n - p
+        if diff > 9_223_372_036_854_775_808u64 {
+            fail Error.Overflow
+        }
+        if diff == 9_223_372_036_854_775_808u64 {
+            std.i64.MIN
+        } else {
+            -diff.to_i64()
+        }
+    }
+}
+
+/// Merges `other` into `c` in place by joining both positive and negative counters.
+pub fn PNCounter.merge(mut c: PNCounter, other: PNCounter) {
+    c.pos.merge(other.pos)
+    c.neg.merge(other.neg)
+}
+
+/// Merges a [[PNCounterDelta]] into `c` in place.
+pub fn PNCounter.merge_delta(mut c: PNCounter, delta: PNCounterDelta) {
+    c.pos.merge_delta(delta.pos)
+    c.neg.merge_delta(delta.neg)
+}
+
+/// Returns the join of `a` and `b`.
+pub fn PNCounter.joined(a: PNCounter, b: PNCounter) -> PNCounter {
+    PNCounter {
+        pos: GCounter.joined(a.pos, b.pos),
+        neg: GCounter.joined(a.neg, b.neg),
+    }
+}
+
+/// Returns `true` iff `a <= b` in the product semilattice order.
+pub fn PNCounter.leq(a: PNCounter, b: PNCounter) -> bool {
+    GCounter.leq(a.pos, b.pos) && GCounter.leq(a.neg, b.neg)
+}
+
+/// Converts this counter into a [[PNCounterDelta]] for full-state sync.
+pub fn PNCounter.to_delta(c: PNCounter) -> PNCounterDelta {
+    PNCounterDelta { pos: c.pos.to_delta(), neg: c.neg.to_delta() }
+}
+
+impl JoinSemilattice for PNCounter {
+    fn join(a: Self, b: Self) -> Self {
+        PNCounter.joined(a, b)
+    }
+
+    fn leq(a: Self, b: Self) -> bool {
+        PNCounter.leq(a, b)
+    }
+}
+
+/// Creates an empty [[PNCounterDelta]].
+pub fn PNCounterDelta.new() -> PNCounterDelta {
+    PNCounterDelta { pos: GCounterDelta.new(), neg: GCounterDelta.new() }
+}
+
+/// Reconstructs a [[PNCounterDelta]] from plain-data positive and negative entry lists.
+pub fn PNCounterDelta.from_entries(
+    pos_entries: Vec<GCounterEntry>,
+    neg_entries: Vec<GCounterEntry>,
+) -> PNCounterDelta fails { Error } {
+    let pos = GCounterDelta.from_entries(pos_entries)?
+    let neg = GCounterDelta.from_entries(neg_entries)?
+    PNCounterDelta { pos, neg }
+}
+
+/// Returns a read view of the positive delta component.
+pub fn PNCounterDelta.pos(d: PNCounterDelta) -> view GCounterDelta {
+    d.pos
+}
+
+/// Returns a read view of the negative delta component.
+pub fn PNCounterDelta.neg(d: PNCounterDelta) -> view GCounterDelta {
+    d.neg
+}
+
+/// Returns `true` if both delta components are empty.
+pub fn PNCounterDelta.is_empty(d: PNCounterDelta) -> bool {
+    d.pos.is_empty() && d.neg.is_empty()
+}
+
+/// Composes `other` into `d` in place.
+pub fn PNCounterDelta.merge(mut d: PNCounterDelta, other: PNCounterDelta) {
+    d.pos.merge(other.pos)
+    d.neg.merge(other.neg)
+}
+
+/// Returns the join of two [[PNCounterDelta]] values.
+pub fn PNCounterDelta.joined(a: PNCounterDelta, b: PNCounterDelta) -> PNCounterDelta {
+    PNCounterDelta {
+        pos: GCounterDelta.joined(a.pos, b.pos),
+        neg: GCounterDelta.joined(a.neg, b.neg),
+    }
+}
+
+/// Returns `true` iff `a <= b` in the delta semilattice order.
+pub fn PNCounterDelta.leq(a: PNCounterDelta, b: PNCounterDelta) -> bool {
+    GCounterDelta.leq(a.pos, b.pos) && GCounterDelta.leq(a.neg, b.neg)
+}
+
+impl JoinSemilattice for PNCounterDelta {
+    fn join(a: Self, b: Self) -> Self {
+        PNCounterDelta.joined(a, b)
+    }
+
+    fn leq(a: Self, b: Self) -> bool {
+        PNCounterDelta.leq(a, b)
+    }
+}

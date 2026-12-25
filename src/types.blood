@@ -1,0 +1,103 @@
+/// `crdt`: pure-Blood state- and delta-state Conflict-free Replicated Data Types
+/// (GCounter, PNCounter, LWW-Register, OR-Set, RGA, and MV-Register).
+///
+/// Every CRDT in this package is a pure, capability-free (`caps: []`), zero-`unsafe` data
+/// structure whose merge operation forms a join-semilattice: commutative, associative, and
+/// idempotent. Callers supply replica IDs, timestamps, and unique causal tags directly.
+namespace crdt
+
+/// A join-semilattice: a partially ordered set closed under a commutative, associative, and
+/// idempotent least upper bound (`join`).
+pub trait JoinSemilattice {
+    /// Returns the least upper bound (join / merge) of `a` and `b`.
+    fn join(a: Self, b: Self) -> Self from { a, b }
+
+    /// Returns `true` iff `a <= b` in the semilattice partial order (`join(a, b) == b`).
+    fn leq(a: Self, b: Self) -> bool
+}
+
+/// A unique causal event identifier `(replica, seq)` used by `OrSet` and `MvRegister`.
+///
+/// Callers must supply a non-empty `replica` and a strictly positive `seq` (`>= 1`) that is
+/// unique for that replica.
+@derive(Eq, Ord, Hash, Show)
+pub struct Dot {
+    pub replica: str,
+    pub seq: u64,
+}
+
+/// Constructs a validated [[Dot]], failing with [[Error.EmptyReplica]] if `replica` is empty or
+/// [[Error.ZeroClock]] if `seq == 0`.
+pub fn Dot.new(replica: str, seq: u64) -> Dot fails { Error } {
+    validate_replica(replica)?
+    validate_clock(seq)?
+    Dot { replica: replica.clone(), seq }
+}
+
+/// A globally unique Lamport timestamp `(clock, replica)` used to identify and order elements
+/// in [[Rga]].
+///
+/// Ordered first by `clock`, then lexicographically by `replica`.
+@derive(Eq, Ord, Hash, Show)
+pub struct LamportId {
+    pub clock: u64,
+    pub replica: str,
+}
+
+/// Constructs a validated [[LamportId]], failing with [[Error.EmptyReplica]] if `replica` is
+/// empty or [[Error.ZeroClock]] if `clock == 0`.
+pub fn LamportId.new(clock: u64, replica: str) -> LamportId fails { Error } {
+    validate_clock(clock)?
+    validate_replica(replica)?
+    LamportId { clock, replica: replica.clone() }
+}
+
+/// A Last-Writer-Wins timestamp `(timestamp, replica)` used by [[LwwRegister]].
+///
+/// Ordered first by `timestamp`, then lexicographically by `replica` as a deterministic
+/// tie-breaker for concurrent writes with identical timestamps.
+@derive(Eq, Ord, Hash, Show)
+pub struct LwwStamp {
+    pub timestamp: u64,
+    pub replica: str,
+}
+
+/// Constructs a validated [[LwwStamp]], failing with [[Error.EmptyReplica]] if `replica` is
+/// empty.
+pub fn LwwStamp.new(timestamp: u64, replica: str) -> LwwStamp fails { Error } {
+    validate_replica(replica)?
+    LwwStamp { timestamp, replica: replica.clone() }
+}
+
+/// Typed errors returned by CRDT validation and mutation operations.
+@derive(Eq, Show)
+pub enum Error {
+    /// A replica identifier was empty.
+    EmptyReplica,
+    /// A causal sequence number or Lamport clock was zero where a positive value is required.
+    ZeroClock,
+    /// A counter arithmetic operation or query overflowed `u64` or `i64` bounds.
+    Overflow,
+    /// A supplied causal [[Dot]] was already observed (live or tombstoned) in this replica.
+    DuplicateDot { dot: Dot },
+    /// A sequence index was outside `0..len` (or `0..=len` for insertion).
+    IndexOutOfRange { index: u64, len: u64 },
+    /// A referenced [[Rga]] element ID does not exist in this replica.
+    UnknownId { id: LamportId },
+    /// A supplied [[Rga]] element ID already exists in this replica.
+    DuplicateId { id: LamportId },
+}
+
+/// Validates that a replica identifier is non-empty.
+priv fn validate_replica(replica: str) fails { Error } {
+    if replica.is_empty() {
+        fail Error.EmptyReplica
+    }
+}
+
+/// Validates that a causal counter or Lamport clock is strictly positive.
+priv fn validate_clock(clock: u64) fails { Error } {
+    if clock == 0 {
+        fail Error.ZeroClock
+    }
+}

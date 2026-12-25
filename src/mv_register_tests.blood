@@ -1,0 +1,65 @@
+/// Unit and edge-case tests for [[MvRegister]] and [[MvRegisterDelta]].
+namespace crdt
+
+test "MvRegister concurrent writes preserve siblings and causal overwrite resolves them" {
+    let a = MvRegister.new<str>()
+    let b = MvRegister.new<str>()
+    assert a.is_empty() && a.len() == 0
+
+    let da = a.set("a", "red")?
+    let db = b.set("b", "blue")?
+
+    a.merge_delta(db)
+    b.merge_delta(da)
+    assert a == b
+    assert a.len() == 2
+    assert a.values() == ["blue", "red"]
+
+    // After observing both siblings, replica A writes a resolved value.
+    let resolve_d = a.set("a", "purple")?
+    assert a.len() == 1
+    assert a.values() == ["purple"]
+
+    b.merge_delta(resolve_d)
+    assert b == a
+    assert b.values() == ["purple"]
+}
+
+test "MvRegister clear suppresses old writes while preserving concurrent unseen writes" {
+    let a = MvRegister.new<str>()
+    let b = MvRegister.new<str>()
+
+    let d1 = a.set("a", "v1")?
+    b.merge_delta(d1)
+
+    let clr = a.clear()
+    let concurrent = b.set("b", "v2")?
+
+    a.merge_delta(concurrent)
+    b.merge_delta(clr)
+
+    assert a == b
+    assert a.values() == ["v2"]
+
+    // Re-applying stale d1 must NOT resurrect "v1".
+    a.merge_delta(d1)
+    assert a.values() == ["v2"]
+}
+
+test "MvRegister snapshot round-trip and validation errors" {
+    let a = MvRegister.new<u64>()
+    let _ = a.set("a", 42u64)?
+
+    let rt = MvRegister.from_snapshot(a.to_entries(), a.to_clock())?
+    assert rt == a
+
+    let d = a.to_delta()
+    let d_rt = MvRegisterDelta.from_snapshot(d.to_entries(), d.to_clock())?
+    assert d_rt == d
+
+    assert (try a.set("", 1u64)) == .Err(Error.EmptyReplica)
+
+    // Clock overflow at u64.MAX
+    let maxed = MvRegister.from_snapshot([], [GCounterEntry { replica: "a", count: std.u64.MAX }])?
+    assert (try maxed.set("a", 1u64)) == .Err(Error.Overflow)
+}

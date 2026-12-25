@@ -1,0 +1,8 @@
+/// Smoke tests ensuring the runnable examples stay verified under `blood test`.
+namespace crdt_examples
+
+test "examples run cleanly under Null Stdio" {
+    provide { std.sys.Stdio.Null } {
+        main()?
+    }
+}

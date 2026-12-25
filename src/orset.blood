@@ -1,0 +1,370 @@
+/// State-based and delta-state Observed-Remove Set (`OrSet<T>`, add-wins semantics).
+///
+/// Every `add(element, dot)` tags `element` with a caller-supplied unique [[Dot]]. Removing an
+/// element tombstones only the dots currently observed for that element on the local replica, so
+/// a concurrent `add` with a fresh dot wins over a concurrent `remove`, and a previously removed
+/// element can be re-added with a new dot.
+///
+/// Canonical invariant: `entries` never stores a dot present in `tombstones` and never retains
+/// an empty dot set. This makes `==` exact and guarantees unconditional commutativity,
+/// associativity, and idempotence of `merge` and `merge_delta`.
+namespace crdt
+
+/// Plain-data `(value, dots)` record for serializing or inspecting live [[OrSet]] entries.
+@derive(Eq, Ord, Show)
+pub struct OrSetEntry<T> {
+    pub value: T,
+    pub dots: Vec<Dot>,
+}
+
+/// An Observed-Remove Set with add-wins conflict resolution and delta-state support.
+@derive(Show)
+pub struct OrSet<T> {
+    priv entries: Map<T, Set<Dot>>,
+    priv tombstones: Set<Dot>,
+}
+
+impl<T: std.Eq + std.Hash> std.Eq for OrSet<T> {
+    fn eq(a: Self, b: Self) -> bool {
+        a.entries == b.entries && a.tombstones == b.tombstones
+    }
+}
+
+/// A minimal delta produced by local [[OrSet]] additions or removals.
+@derive(Show)
+pub struct OrSetDelta<T> {
+    priv entries: Map<T, Set<Dot>>,
+    priv tombstones: Set<Dot>,
+}
+
+impl<T: std.Eq + std.Hash> std.Eq for OrSetDelta<T> {
+    fn eq(a: Self, b: Self) -> bool {
+        a.entries == b.entries && a.tombstones == b.tombstones
+    }
+}
+
+/// Creates an empty [[OrSet]] (bottom element of the semilattice).
+pub fn OrSet.new<T>() -> OrSet<T> {
+    OrSet { entries: Map.new(), tombstones: Set.new() }
+}
+
+/// Reconstructs an [[OrSet]] from plain-data live entries and tombstones, normalizing away any
+/// live dots already superseded by `tombstones`.
+///
+/// Fails with [[Error.EmptyReplica]] or [[Error.ZeroClock]] if any [[Dot]] is invalid.
+pub fn OrSet.from_snapshot<T: std.Eq + std.Hash + std.Clone + Storable>(
+    entries: Vec<OrSetEntry<T>>,
+    tombstones: Vec<Dot>,
+) -> OrSet<T> fails { Error } {
+    let s = OrSet.new<T>()
+    for td in tombstones {
+        validate_replica(td.replica)?
+        validate_clock(td.seq)?
+        let _ = s.tombstones.insert(td.clone())
+    }
+    for e in entries {
+        for d in e.dots {
+            validate_replica(d.replica)?
+            validate_clock(d.seq)?
+            if !s.tombstones.contains(d) {
+                orset_insert_live_dot(mut s.entries, e.value.clone(), d.clone())
+            }
+        }
+    }
+    s
+}
+
+/// Returns `true` if `value` is currently present in the set.
+pub fn OrSet.contains<T: std.Eq + std.Hash>(s: OrSet<T>, value: T) -> bool {
+    s.entries.contains(value)
+}
+
+/// Returns the number of distinct elements currently in the set.
+pub fn OrSet.len<T>(s: OrSet<T>) -> u64 {
+    s.entries.len()
+}
+
+/// Returns `true` if the set currently contains no live elements.
+pub fn OrSet.is_empty<T>(s: OrSet<T>) -> bool {
+    s.entries.len() == 0
+}
+
+/// Returns the number of recorded tombstone dots.
+pub fn OrSet.tombstone_count<T>(s: OrSet<T>) -> u64 {
+    s.tombstones.len()
+}
+
+/// Returns all live elements sorted deterministically in ascending order.
+pub fn OrSet.values<T: std.Ord + std.Clone + Storable>(s: OrSet<T>) -> Vec<T> {
+    let out = s.entries.keys()
+    out.sort_by { a, b => a.cmp(b) }
+    out
+}
+
+/// Returns all live `(value, dots)` entries in deterministic sorted order for serialization.
+pub fn OrSet.to_entries<T: std.Ord + std.Clone + Storable>(s: OrSet<T>) -> Vec<OrSetEntry<T>> {
+    orset_entries_sorted(s.entries)
+}
+
+/// Returns all tombstone dots sorted deterministically for serialization.
+pub fn OrSet.to_tombstones<T>(s: OrSet<T>) -> Vec<Dot> {
+    orset_dots_sorted(s.tombstones)
+}
+
+/// Adds `value` tagged with unique causal `dot` and returns the minimal [[OrSetDelta]].
+///
+/// Fails with [[Error.EmptyReplica]] if `dot.replica` is empty, [[Error.ZeroClock]] if
+/// `dot.seq == 0`, or [[Error.DuplicateDot]] if `dot` is already observed (live or tombstoned)
+/// in this replica.
+pub fn OrSet.add<T: std.Eq + std.Hash + std.Clone + Storable>(
+    mut s: OrSet<T>,
+    move value: T,
+    move dot: Dot,
+) -> OrSetDelta<T> fails { Error } {
+    validate_replica(dot.replica)?
+    validate_clock(dot.seq)?
+    if s.tombstones.contains(dot) || orset_entries_has_dot(s.entries, dot) {
+        fail Error.DuplicateDot { dot }
+    }
+    orset_insert_live_dot(mut s.entries, value.clone(), dot.clone())
+    let delta_entries: Map<T, Set<Dot>> = Map.new()
+    orset_insert_live_dot(mut delta_entries, move value, move dot)
+    OrSetDelta { entries: delta_entries, tombstones: Set.new() }
+}
+
+/// Removes `value` by tombstoning every dot currently observed for `value` on this replica, and
+/// returns the minimal [[OrSetDelta]] containing only those tombstones.
+///
+/// Removing an absent element is a no-op that returns an empty delta.
+pub fn OrSet.remove<T: std.Eq + std.Hash>(mut s: OrSet<T>, value: T) -> OrSetDelta<T> {
+    let removed = s.entries.remove(value)
+    match move removed {
+        .None => OrSetDelta.new<T>(),
+        .Some(dots) => {
+            let delta_tombs: Set<Dot> = Set.new()
+            let ds = dots.items_view()
+            for i in 0..ds.len() {
+                let _ = s.tombstones.insert(ds[i].clone())
+                let _ = delta_tombs.insert(ds[i].clone())
+            }
+            OrSetDelta { entries: Map.new(), tombstones: delta_tombs }
+        },
+    }
+}
+
+/// Merges `other` into `s` in place.
+pub fn OrSet.merge<T: std.Eq + std.Hash + std.Clone + Storable>(mut s: OrSet<T>, other: OrSet<T>) {
+    let (entries, tombstones) = orset_join_parts(s.entries, s.tombstones, other.entries, other.tombstones)
+    s.entries = entries
+    s.tombstones = tombstones
+}
+
+/// Merges an [[OrSetDelta]] into `s` in place.
+pub fn OrSet.merge_delta<T: std.Eq + std.Hash + std.Clone + Storable>(
+    mut s: OrSet<T>,
+    delta: OrSetDelta<T>,
+) {
+    let (entries, tombstones) = orset_join_parts(s.entries, s.tombstones, delta.entries, delta.tombstones)
+    s.entries = entries
+    s.tombstones = tombstones
+}
+
+/// Returns the join of `a` and `b`.
+pub fn OrSet.joined<T: std.Eq + std.Hash + std.Clone + Storable>(a: OrSet<T>, b: OrSet<T>) -> OrSet<T> {
+    let (entries, tombstones) = orset_join_parts(a.entries, a.tombstones, b.entries, b.tombstones)
+    OrSet { entries, tombstones }
+}
+
+/// Returns `true` iff `a <= b` in the semilattice partial order:
+/// `a.tombstones ⊆ b.tombstones` and every live `(value, dot)` in `a` is either live under
+/// `value` in `b` or present in `b.tombstones`.
+pub fn OrSet.leq<T: std.Eq + std.Hash>(a: OrSet<T>, b: OrSet<T>) -> bool {
+    orset_parts_leq(a.entries, a.tombstones, b.entries, b.tombstones)
+}
+
+/// Converts this set into an [[OrSetDelta]] for full-state sync.
+pub fn OrSet.to_delta<T: std.Clone + Storable>(s: OrSet<T>) -> OrSetDelta<T> {
+    OrSetDelta { entries: s.entries.clone(), tombstones: s.tombstones.clone() }
+}
+
+impl<T: std.Eq + std.Hash + std.Clone + Storable> JoinSemilattice for OrSet<T> {
+    fn join(a: Self, b: Self) -> Self {
+        OrSet.joined(a, b)
+    }
+
+    fn leq(a: Self, b: Self) -> bool {
+        OrSet.leq(a, b)
+    }
+}
+
+/// Creates an empty [[OrSetDelta]].
+pub fn OrSetDelta.new<T>() -> OrSetDelta<T> {
+    OrSetDelta { entries: Map.new(), tombstones: Set.new() }
+}
+
+/// Reconstructs an [[OrSetDelta]] from plain-data entries and tombstones.
+pub fn OrSetDelta.from_snapshot<T: std.Eq + std.Hash + std.Clone + Storable>(
+    entries: Vec<OrSetEntry<T>>,
+    tombstones: Vec<Dot>,
+) -> OrSetDelta<T> fails { Error } {
+    let s = OrSet.from_snapshot(entries, tombstones)?
+    OrSetDelta { entries: s.entries, tombstones: s.tombstones }
+}
+
+/// Returns `true` if this delta contains neither additions nor tombstones.
+pub fn OrSetDelta.is_empty<T>(d: OrSetDelta<T>) -> bool {
+    d.entries.len() == 0 && d.tombstones.len() == 0
+}
+
+/// Returns all live `(value, dots)` entries in this delta, sorted deterministically.
+pub fn OrSetDelta.to_entries<T: std.Ord + std.Clone + Storable>(d: OrSetDelta<T>) -> Vec<OrSetEntry<T>> {
+    orset_entries_sorted(d.entries)
+}
+
+/// Returns all tombstone dots in this delta, sorted deterministically.
+pub fn OrSetDelta.to_tombstones<T>(d: OrSetDelta<T>) -> Vec<Dot> {
+    orset_dots_sorted(d.tombstones)
+}
+
+/// Composes `other` into `d` in place.
+pub fn OrSetDelta.merge<T: std.Eq + std.Hash + std.Clone + Storable>(
+    mut d: OrSetDelta<T>,
+    other: OrSetDelta<T>,
+) {
+    let (entries, tombstones) = orset_join_parts(d.entries, d.tombstones, other.entries, other.tombstones)
+    d.entries = entries
+    d.tombstones = tombstones
+}
+
+/// Returns the join of two [[OrSetDelta]] values.
+pub fn OrSetDelta.joined<T: std.Eq + std.Hash + std.Clone + Storable>(
+    a: OrSetDelta<T>,
+    b: OrSetDelta<T>,
+) -> OrSetDelta<T> {
+    let (entries, tombstones) = orset_join_parts(a.entries, a.tombstones, b.entries, b.tombstones)
+    OrSetDelta { entries, tombstones }
+}
+
+/// Returns `true` iff `a <= b` in the delta semilattice order.
+pub fn OrSetDelta.leq<T: std.Eq + std.Hash>(a: OrSetDelta<T>, b: OrSetDelta<T>) -> bool {
+    orset_parts_leq(a.entries, a.tombstones, b.entries, b.tombstones)
+}
+
+impl<T: std.Eq + std.Hash + std.Clone + Storable> JoinSemilattice for OrSetDelta<T> {
+    fn join(a: Self, b: Self) -> Self {
+        OrSetDelta.joined(a, b)
+    }
+
+    fn leq(a: Self, b: Self) -> bool {
+        OrSetDelta.leq(a, b)
+    }
+}
+
+priv fn orset_insert_live_dot<T: std.Eq + std.Hash + std.Clone + Storable>(
+    mut entries: Map<T, Set<Dot>>,
+    move value: T,
+    move dot: Dot,
+) {
+    let ds: Set<Dot> = entries.remove(value) ?? Set.new()
+    let _ = ds.insert(move dot)
+    entries.insert(move value, move ds)
+}
+
+priv fn orset_entries_has_dot<T>(entries: Map<T, Set<Dot>>, dot: Dot) -> bool {
+    let vs = entries.values_view()
+    for i in 0..vs.len() {
+        if vs[i].contains(dot) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn orset_join_parts<T: std.Eq + std.Hash + std.Clone + Storable>(
+    a_entries: Map<T, Set<Dot>>,
+    a_tombs: Set<Dot>,
+    b_entries: Map<T, Set<Dot>>,
+    b_tombs: Set<Dot>,
+) -> (Map<T, Set<Dot>>, Set<Dot>) {
+    let out_tombs = a_tombs.clone()
+    let bt = b_tombs.items_view()
+    for i in 0..bt.len() {
+        let _ = out_tombs.insert(bt[i].clone())
+    }
+    let out_entries: Map<T, Set<Dot>> = Map.new()
+    let aks = a_entries.keys()
+    let avs = a_entries.values()
+    for i in 0..aks.len() {
+        let ds = avs[i].items_view()
+        for j in 0..ds.len() {
+            if !out_tombs.contains(ds[j]) {
+                orset_insert_live_dot(mut out_entries, aks[i].clone(), ds[j].clone())
+            }
+        }
+    }
+    let bks = b_entries.keys()
+    let bvs = b_entries.values()
+    for i in 0..bks.len() {
+        let ds = bvs[i].items_view()
+        for j in 0..ds.len() {
+            if !out_tombs.contains(ds[j]) {
+                orset_insert_live_dot(mut out_entries, bks[i].clone(), ds[j].clone())
+            }
+        }
+    }
+    (out_entries, out_tombs)
+}
+
+priv fn orset_parts_leq<T: std.Eq + std.Hash>(
+    a_entries: Map<T, Set<Dot>>,
+    a_tombs: Set<Dot>,
+    b_entries: Map<T, Set<Dot>>,
+    b_tombs: Set<Dot>,
+) -> bool {
+    let at = a_tombs.items_view()
+    for i in 0..at.len() {
+        if !b_tombs.contains(at[i]) {
+            return false
+        }
+    }
+    let aks = a_entries.keys_view()
+    let avs = a_entries.values_view()
+    for i in 0..aks.len() {
+        let ds = avs[i].items_view()
+        for j in 0..ds.len() {
+            if b_tombs.contains(ds[j]) { continue }
+            match b_entries.get_view(aks[i]) {
+                .Some(bds) => {
+                    if !bds.contains(ds[j]) {
+                        return false
+                    }
+                },
+                .None => return false,
+            }
+        }
+    }
+    true
+}
+
+priv fn orset_dots_sorted(s: Set<Dot>) -> Vec<Dot> {
+    let ds = s.items_view()
+    let out: Vec<Dot> = Vec.with_capacity(ds.len())
+    for i in 0..ds.len() {
+        out.push(ds[i].clone())
+    }
+    out.sort_by { a, b => a.cmp(b) }
+    out
+}
+
+priv fn orset_entries_sorted<T: std.Ord + std.Clone + Storable>(m: Map<T, Set<Dot>>) -> Vec<OrSetEntry<T>> {
+    let ks = m.keys()
+    let vs = m.values()
+    let out: Vec<OrSetEntry<T>> = []
+    for i in 0..ks.len() {
+        if vs[i].len() > 0 {
+            out.push(OrSetEntry { value: ks[i].clone(), dots: orset_dots_sorted(vs[i]) })
+        }
+    }
+    out.sort_by { a, b => a.value.cmp(b.value) }
+    out
+}

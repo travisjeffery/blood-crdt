@@ -1,0 +1,102 @@
+/// Unit and edge-case tests for [[PNCounter]] and [[PNCounterDelta]].
+namespace crdt
+
+test "PNCounter increments, decrements, and negative values" {
+    let c = PNCounter.new()
+    assert c.is_empty()
+    assert c.value()? == 0
+
+    let d1 = c.increment("a", 5)?
+    assert !d1.is_empty()
+    assert c.value()? == 5
+
+    let d2 = c.decrement("a", 8)?
+    assert !d2.is_empty()
+    assert c.value()? == -3
+
+    let _ = c.inc("b")?
+    let _ = c.dec("b")?
+    let _ = c.dec("b")?
+    assert c.value()? == -4
+}
+
+test "PNCounter concurrent delta and full-state convergence" {
+    let a = PNCounter.new()
+    let b = PNCounter.new()
+    let c = PNCounter.new()
+
+    let d1 = a.increment("a", 10)?
+    let d2 = a.decrement("a", 3)?
+    let d3 = b.decrement("b", 12)?
+    let d4 = c.increment("c", 7)?
+
+    let delta_peer = PNCounter.new()
+    delta_peer.merge_delta(d4)
+    delta_peer.merge_delta(d2)
+    delta_peer.merge_delta(d3)
+    delta_peer.merge_delta(d1)
+
+    let batch = PNCounterDelta.joined(d1, d3)
+    batch.merge(d2)
+    batch.merge(d4)
+    let batch_peer = PNCounter.new()
+    batch_peer.merge_delta(batch)
+
+    let full = PNCounter.joined(PNCounter.joined(a, b), c)
+
+    assert delta_peer == full
+    assert batch_peer == full
+    assert full.value()? == 2
+}
+
+test "PNCounter exact i64 boundary values and cancellation" {
+    // Exact i64.MAX
+    let max_c = PNCounter.new()
+    let _ = max_c.increment("a", 9_223_372_036_854_775_807u64)?
+    assert max_c.value()? == std.i64.MAX
+
+    // Exact i64.MIN (-2^63)
+    let min_c = PNCounter.new()
+    let _ = min_c.decrement("a", 9_223_372_036_854_775_808u64)?
+    assert min_c.value()? == std.i64.MIN
+
+    // Exact cancellation at u64.MAX - u64.MAX == 0 without overflow
+    let cancel = PNCounter.new()
+    let _ = cancel.increment("a", std.u64.MAX)?
+    let _ = cancel.decrement("a", std.u64.MAX)?
+    assert cancel.value()? == 0
+
+    // Positive overflow (i64.MAX + 1)
+    let pos_ov = PNCounter.new()
+    let _ = pos_ov.increment("a", 9_223_372_036_854_775_808u64)?
+    assert (try pos_ov.value()) == .Err(Error.Overflow)
+
+    // Negative overflow (-(2^63 + 1))
+    let neg_ov = PNCounter.new()
+    let _ = neg_ov.decrement("a", 9_223_372_036_854_775_809u64)?
+    assert (try neg_ov.value()) == .Err(Error.Overflow)
+
+    // Empty replica rejected
+    let bad = PNCounter.new()
+    assert (try bad.inc("")) == .Err(Error.EmptyReplica)
+    assert (try bad.dec("")) == .Err(Error.EmptyReplica)
+}
+
+test "PNCounter snapshot round-trip and semilattice order" {
+    let a = PNCounter.from_entries(
+        [GCounterEntry { replica: "a", count: 4 }],
+        [GCounterEntry { replica: "b", count: 1 }],
+    )?
+    let b = PNCounter.from_parts(
+        GCounter.from_entries([GCounterEntry { replica: "a", count: 4 }, GCounterEntry { replica: "c", count: 2 }])?,
+        GCounter.from_entries([GCounterEntry { replica: "b", count: 3 }])?,
+    )
+    assert PNCounter.leq(a, b)
+    assert !PNCounter.leq(b, a)
+    assert a.pos().value()? == 4
+    assert a.neg().value()? == 1
+
+    let d = a.to_delta()
+    let d_rt = PNCounterDelta.from_entries(d.pos().to_entries(), d.neg().to_entries())?
+    assert d_rt == d
+}

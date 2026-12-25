@@ -1,0 +1,1111 @@
+/// `pkg/verify` algebraic semilattice proofs, differential delta-vs-full equivalence tests,
+/// exhaustive BFS multi-replica convergence model checks, and fail-first mutation gates for
+/// every CRDT in `blood-crdt`.
+namespace crdt
+
+// ===========================================================================
+// Generic join-semilattice law checker & shared tape helpers
+// ===========================================================================
+
+/// Verifies all join-semilattice axioms on an arbitrary triple `(a, b, c)`:
+/// 1. Commutativity: `join(a, b) == join(b, a)`
+/// 2. Associativity: `join(join(a, b), c) == join(a, join(b, c))`
+/// 3. Idempotence: `join(a, a) == a` (and for `b`, `c`)
+/// 4. Inflation / upper bound: `a <= join(a, b)` and `b <= join(a, b)`
+/// 5. Least-upper-bound order equivalence: `leq(x, y) == (join(x, y) == y)`
+/// 6. Reflexivity: `leq(a, a)`
+/// 7. Transitivity & antisymmetry along `a <= join(a, b) <= join(join(a, b), c)`
+priv fn check_semilattice_axioms<S: std.Eq>(
+    a: S,
+    b: S,
+    c: S,
+    join_op: (S, S) -> S from {},
+    leq_op: (S, S) -> bool,
+) -> bool {
+    // Idempotence & reflexivity
+    if !(join_op(a, a) == a) { return false }
+    if !(join_op(b, b) == b) { return false }
+    if !(join_op(c, c) == c) { return false }
+    if !leq_op(a, a) || !leq_op(b, b) || !leq_op(c, c) {
+        return false
+    }
+
+    // Commutativity
+    let ab = join_op(a, b)
+    let ba = join_op(b, a)
+    if !(ab == ba) { return false }
+
+    // Associativity
+    let abc_l = join_op(ab, c)
+    let bc = join_op(b, c)
+    let abc_r = join_op(a, bc)
+    if !(abc_l == abc_r) { return false }
+
+    // Upper-bound inflation: merged state >= each input
+    if !leq_op(a, ab) || !leq_op(b, ab) { return false }
+    if !leq_op(ab, abc_l) || !leq_op(c, abc_l) { return false }
+
+    // Transitivity: a <= ab <= abc_l => a <= abc_l
+    if !leq_op(a, abc_l) || !leq_op(b, abc_l) { return false }
+
+    // Order equivalence: leq(x, y) <=> join(x, y) == y
+    if leq_op(a, b) != (ab == b) { return false }
+    if leq_op(b, a) != (ba == a) { return false }
+    if leq_op(a, c) != (join_op(a, c) == c) { return false }
+    if leq_op(ab, a) != (join_op(ab, a) == a) { return false }
+
+    // Antisymmetry: if a <= b and b <= a then a == b
+    if leq_op(a, b) && leq_op(b, a) && !(a == b) { return false }
+
+    true
+}
+
+priv fn pick_replica(mut t: std.Tape) -> str {
+    match t.pick(4) {
+        0 => "r0",
+        1 => "r1",
+        2 => "r2",
+        _ => "r3",
+    }
+}
+
+/// Deterministic Fisher-Yates permutation of `0..n` drawn from `t`.
+priv fn draw_permutation(mut t: std.Tape, n: u64) -> Vec<u64> {
+    let perm: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        perm.push(i)
+    }
+    let i: u64 = n
+    while i > 1 {
+        i -= 1
+        let j: u64 = t.pick(i + 1)
+        if i != j {
+            let tmp: u64 = perm[i]
+            perm[i] = perm[j]
+            perm[j] = tmp
+        }
+    }
+    perm
+}
+
+// ===========================================================================
+// Tape generators for each CRDT
+// ===========================================================================
+
+priv fn draw_gcounter(mut t: std.Tape) -> GCounter {
+    let c = GCounter.new()
+    let ops = t.pick(6)
+    for _ in 0..ops {
+        let r = pick_replica(mut t)
+        let amt = t.pick(10)
+        let _ = try c.increment(r, amt)
+    }
+    c
+}
+
+priv fn draw_pncounter(mut t: std.Tape) -> PNCounter {
+    let c = PNCounter.new()
+    let ops = t.pick(6)
+    for _ in 0..ops {
+        let r = pick_replica(mut t)
+        let amt = t.pick(10)
+        if t.bool() {
+            let _ = try c.increment(r, amt)
+        } else {
+            let _ = try c.decrement(r, amt)
+        }
+    }
+    c
+}
+
+priv fn draw_lww_u64(mut t: std.Tape) -> LwwRegister<u64> {
+    if t.pick(5) == 0 {
+        return LwwRegister.new<u64>()
+    }
+    // Small timestamp range (0..4) deliberately forces timestamp & (ts, replica) ties!
+    let ts = t.pick(4)
+    let r = pick_replica(mut t)
+    let v = t.pick(5)
+    (try LwwRegister.with_value(v, ts, r)).ok() ?? LwwRegister.new<u64>()
+}
+
+priv fn draw_orset_u64(mut t: std.Tape) -> OrSet<u64> {
+    let s = OrSet.new<u64>()
+    let ops = t.pick(7)
+    let next_seq: u64 = 1
+    for _ in 0..ops {
+        let val = t.pick(4)
+        if t.bool() {
+            let r = pick_replica(mut t)
+            let seq = t.uint_span(1, 5)
+            if (try Dot.new(r, seq)).ok() is .Some(dot) {
+                let _ = try s.add(val, move dot)
+            }
+            next_seq += 1
+        } else {
+            let _ = s.remove(val)
+        }
+    }
+    // Also randomly inject a standalone tombstone to cover non-causal states.
+    if t.bool() {
+        let r = pick_replica(mut t)
+        let seq = t.uint_span(1, 5)
+        if (try Dot.new(r, seq)).ok() is .Some(dot) {
+            if (try OrSetDelta.from_snapshot<u64>([], [move dot])).ok() is .Some(d) {
+                s.merge_delta(d)
+            }
+        }
+    }
+    s
+}
+
+priv fn draw_rga_u64(mut t: std.Tape) -> Rga<u64> {
+    let r = Rga.new<u64>()
+    let ops = t.pick(7)
+    for step in 0..ops {
+        let cur_len = r.len()
+        if cur_len > 0 && t.pick(3) == 0 {
+            let idx = t.pick(cur_len)
+            let _ = try r.delete_at(idx)
+        } else {
+            let idx = t.pick(cur_len + 1)
+            let rep = pick_replica(mut t)
+            let clock = r.max_clock() + 1 + t.pick(2) + (step % 2)
+            let val = t.pick(8)
+            if (try LamportId.new(clock, rep)).ok() is .Some(id) {
+                let _ = try r.insert_at(idx, val, move id)
+            }
+        }
+    }
+    r
+}
+
+priv fn draw_mv_u64(mut t: std.Tape) -> MvRegister<u64> {
+    let r = MvRegister.new<u64>()
+    let ops = t.pick(6)
+    for _ in 0..ops {
+        let kind = t.pick(4)
+        if kind == 0 {
+            let _ = r.clear()
+        } else if kind == 1 {
+            // Merge a concurrent sibling branch to create multi-value states.
+            let sib = MvRegister.new<u64>()
+            let _ = try sib.set(pick_replica(mut t), t.pick(8))
+            r.merge(sib)
+        } else {
+            let _ = try r.set(pick_replica(mut t), t.pick(8))
+        }
+    }
+    r
+}
+
+// ===========================================================================
+// 1. Property proofs: Join-semilattice axioms for all 6 CRDTs & their deltas
+// ===========================================================================
+
+test "verify: GCounter and GCounterDelta satisfy join-semilattice axioms" {
+    verify.property(.{ name: "gcounter_semilattice", seed: 101, trials: 200 }) { mut t =>
+        let a = draw_gcounter(mut t)
+        let b = draw_gcounter(mut t)
+        let c = draw_gcounter(mut t)
+        let da = a.to_delta()
+        let db = b.to_delta()
+        let dc = c.to_delta()
+        JoinSemilattice.join(a, b) == GCounter.joined(a, b)
+            && check_semilattice_axioms(a, b, c, { x, y => GCounter.joined(x, y) }, { x, y => JoinSemilattice.leq(x, y) })
+            && check_semilattice_axioms(da, db, dc, { x, y => GCounterDelta.joined(x, y) }, { x, y => JoinSemilattice.leq(x, y) })
+    }
+}
+
+test "verify: PNCounter and PNCounterDelta satisfy join-semilattice axioms" {
+    verify.property(.{ name: "pncounter_semilattice", seed: 102, trials: 200 }) { mut t =>
+        let a = draw_pncounter(mut t)
+        let b = draw_pncounter(mut t)
+        let c = draw_pncounter(mut t)
+        let da = a.to_delta()
+        let db = b.to_delta()
+        let dc = c.to_delta()
+        JoinSemilattice.join(a, b) == PNCounter.joined(a, b)
+            && check_semilattice_axioms(a, b, c, { x, y => PNCounter.joined(x, y) }, { x, y => JoinSemilattice.leq(x, y) })
+            && check_semilattice_axioms(da, db, dc, { x, y => PNCounterDelta.joined(x, y) }, { x, y => JoinSemilattice.leq(x, y) })
+    }
+}
+
+test "verify: LwwRegister and LwwRegisterDelta satisfy join-semilattice axioms" {
+    verify.property(.{ name: "lww_semilattice", seed: 103, trials: 200 }) { mut t =>
+        let a = draw_lww_u64(mut t)
+        let b = draw_lww_u64(mut t)
+        let c = draw_lww_u64(mut t)
+        let da = a.to_delta()
+        let db = b.to_delta()
+        let dc = c.to_delta()
+        JoinSemilattice.join(a, b) == LwwRegister.joined(a, b)
+            && check_semilattice_axioms(a, b, c, { x, y => LwwRegister.joined(x, y) }, { x, y => JoinSemilattice.leq(x, y) })
+            && check_semilattice_axioms(da, db, dc, { x, y => LwwRegisterDelta.joined(x, y) }, { x, y => JoinSemilattice.leq(x, y) })
+    }
+}
+
+test "verify: OrSet and OrSetDelta satisfy join-semilattice axioms" {
+    verify.property(.{ name: "orset_semilattice", seed: 104, trials: 200 }) { mut t =>
+        let a = draw_orset_u64(mut t)
+        let b = draw_orset_u64(mut t)
+        let c = draw_orset_u64(mut t)
+        let da = a.to_delta()
+        let db = b.to_delta()
+        let dc = c.to_delta()
+        JoinSemilattice.join(a, b) == OrSet.joined(a, b)
+            && check_semilattice_axioms(a, b, c, { x, y => OrSet.joined(x, y) }, { x, y => JoinSemilattice.leq(x, y) })
+            && check_semilattice_axioms(da, db, dc, { x, y => OrSetDelta.joined(x, y) }, { x, y => JoinSemilattice.leq(x, y) })
+    }
+}
+
+test "verify: Rga and RgaDelta satisfy join-semilattice axioms" {
+    verify.property(.{ name: "rga_semilattice", seed: 105, trials: 200 }) { mut t =>
+        let a = draw_rga_u64(mut t)
+        let b = draw_rga_u64(mut t)
+        let c = draw_rga_u64(mut t)
+        let da = a.to_delta()
+        let db = b.to_delta()
+        let dc = c.to_delta()
+        JoinSemilattice.join(a, b) == Rga.joined(a, b)
+            && check_semilattice_axioms(a, b, c, { x, y => Rga.joined(x, y) }, { x, y => JoinSemilattice.leq(x, y) })
+            && check_semilattice_axioms(da, db, dc, { x, y => RgaDelta.joined(x, y) }, { x, y => JoinSemilattice.leq(x, y) })
+    }
+}
+
+test "verify: MvRegister and MvRegisterDelta satisfy join-semilattice axioms" {
+    verify.property(.{ name: "mv_semilattice", seed: 106, trials: 200 }) { mut t =>
+        let a = draw_mv_u64(mut t)
+        let b = draw_mv_u64(mut t)
+        let c = draw_mv_u64(mut t)
+        let da = a.to_delta()
+        let db = b.to_delta()
+        let dc = c.to_delta()
+        JoinSemilattice.join(a, b) == MvRegister.joined(a, b)
+            && check_semilattice_axioms(a, b, c, { x, y => MvRegister.joined(x, y) }, { x, y => JoinSemilattice.leq(x, y) })
+            && check_semilattice_axioms(da, db, dc, { x, y => MvRegisterDelta.joined(x, y) }, { x, y => JoinSemilattice.leq(x, y) })
+    }
+}
+
+// ===========================================================================
+// 2. Property proofs: Arbitrary-order delta convergence == full-state merge
+// ===========================================================================
+
+test "verify: GCounter replicas receiving deltas in any order converge to full-state merge" {
+    verify.property(.{ name: "gcounter_delta_convergence", seed: 201, trials: 200 }) { mut t =>
+        let reps: Vec<GCounter> = [GCounter.new(), GCounter.new(), GCounter.new()]
+        let deltas: Vec<GCounterDelta> = []
+        let expected_sum: u64 = 0
+        let ops = t.uint_span(1, 12)
+        for _ in 0..ops {
+            let idx = t.pick(3)
+            let name = if idx == 0 { "r0" } else if idx == 1 { "r1" } else { "r2" }
+            let amt = t.pick(20)
+            let d = (try reps[idx].increment(name, amt)).ok() ?? return false
+            expected_sum += amt
+            deltas.push(move d)
+        }
+
+        // Full-state merge of all 3 replicas.
+        let full = GCounter.joined(GCounter.joined(reps[0], reps[1]), reps[2])
+        let full_val = (try full.value()).ok() ?? return false
+        if full_val != expected_sum { return false }
+
+        // Two independent peers apply all deltas in two distinct random permutations.
+        let p1 = draw_permutation(mut t, deltas.len())
+        let p2 = draw_permutation(mut t, deltas.len())
+        let peer1 = GCounter.new()
+        let peer2 = GCounter.new()
+        let composed = GCounterDelta.new()
+        for k in 0..deltas.len() {
+            peer1.merge_delta(deltas[p1[k]])
+            peer2.merge_delta(deltas[p2[k]])
+            composed.merge(deltas[p2[k]])
+        }
+        let peer3 = GCounter.new()
+        peer3.merge_delta(composed)
+        peer1 == full && peer2 == full && peer3 == full
+    }
+}
+
+test "verify: PNCounter replicas receiving deltas in any order converge to exact signed sum" {
+    verify.property(.{ name: "pncounter_delta_convergence", seed: 202, trials: 200 }) { mut t =>
+        let reps: Vec<PNCounter> = [PNCounter.new(), PNCounter.new(), PNCounter.new()]
+        let deltas: Vec<PNCounterDelta> = []
+        let expected: i64 = 0
+        let ops = t.uint_span(1, 12)
+        for _ in 0..ops {
+            let idx = t.pick(3)
+            let name = if idx == 0 { "r0" } else if idx == 1 { "r1" } else { "r2" }
+            let amt = t.pick(20)
+            if t.bool() {
+                let d = (try reps[idx].increment(name, amt)).ok() ?? return false
+                expected += amt.to_i64()
+                deltas.push(move d)
+            } else {
+                let d = (try reps[idx].decrement(name, amt)).ok() ?? return false
+                expected -= amt.to_i64()
+                deltas.push(move d)
+            }
+        }
+        let full = PNCounter.joined(PNCounter.joined(reps[0], reps[1]), reps[2])
+        let full_val = (try full.value()).ok() ?? return false
+        if full_val != expected { return false }
+
+        let p1 = draw_permutation(mut t, deltas.len())
+        let peer = PNCounter.new()
+        for k in 0..deltas.len() {
+            peer.merge_delta(deltas[p1[k]])
+        }
+        peer == full
+    }
+}
+
+test "verify: LwwRegister deltas in any order converge to full-state merge" {
+    verify.property(.{ name: "lww_delta_convergence", seed: 203, trials: 200 }) { mut t =>
+        let reps: Vec<LwwRegister<u64>> = [
+            LwwRegister.new<u64>(),
+            LwwRegister.new<u64>(),
+            LwwRegister.new<u64>(),
+        ]
+        let deltas: Vec<LwwRegisterDelta<u64>> = []
+        let ops = t.uint_span(1, 12)
+        for _ in 0..ops {
+            let idx = t.pick(3)
+            let name = if idx == 0 { "r0" } else if idx == 1 { "r1" } else { "r2" }
+            let ts = t.pick(8)
+            let val = t.pick(100)
+            let d = (try reps[idx].set(val, ts, name)).ok() ?? return false
+            deltas.push(move d)
+        }
+        let full = LwwRegister.joined(LwwRegister.joined(reps[0], reps[1]), reps[2])
+        let p1 = draw_permutation(mut t, deltas.len())
+        let p2 = draw_permutation(mut t, deltas.len())
+        let peer1 = LwwRegister.new<u64>()
+        let peer2 = LwwRegister.new<u64>()
+        for k in 0..deltas.len() {
+            peer1.merge_delta(deltas[p1[k]])
+            peer2.merge_delta(deltas[p2[k]])
+        }
+        peer1 == full && peer2 == full
+    }
+}
+
+test "verify: OrSet deltas in arbitrary non-causal order converge to full-state merge" {
+    verify.property(.{ name: "orset_delta_convergence", seed: 204, trials: 200 }) { mut t =>
+        let reps: Vec<OrSet<u64>> = [OrSet.new<u64>(), OrSet.new<u64>(), OrSet.new<u64>()]
+        let seqs: Vec<u64> = [0, 0, 0]
+        let deltas: Vec<OrSetDelta<u64>> = []
+        let ops = t.uint_span(1, 12)
+        for _ in 0..ops {
+            let idx = t.pick(3)
+            let name = if idx == 0 { "r0" } else if idx == 1 { "r1" } else { "r2" }
+            let elem = t.pick(4)
+            let action = t.pick(3)
+            if action == 0 {
+                // Local add with unique per-replica monotonic seq
+                seqs[idx] += 1
+                let dot = (try Dot.new(name, seqs[idx])).ok() ?? return false
+                let d = (try reps[idx].add(elem, move dot)).ok() ?? return false
+                deltas.push(move d)
+            } else if action == 1 {
+                // Local remove
+                let d = reps[idx].remove(elem)
+                deltas.push(move d)
+            } else {
+                // Partial gossip between two replicas before further ops
+                let src = t.pick(3)
+                let snap = reps[src].clone()
+                reps[idx].merge(snap)
+            }
+        }
+        let full = OrSet.joined(OrSet.joined(reps[0], reps[1]), reps[2])
+        let p1 = draw_permutation(mut t, deltas.len())
+        let p2 = draw_permutation(mut t, deltas.len())
+        let peer1 = OrSet.new<u64>()
+        let peer2 = OrSet.new<u64>()
+        for k in 0..deltas.len() {
+            peer1.merge_delta(deltas[p1[k]])
+            peer2.merge_delta(deltas[p2[k]])
+        }
+        peer1 == full && peer2 == full && peer1.values() == full.values()
+    }
+}
+
+test "verify: Rga deltas in arbitrary non-causal order converge to full-state merge" {
+    verify.property(.{ name: "rga_delta_convergence", seed: 205, trials: 200 }) { mut t =>
+        let reps: Vec<Rga<u64>> = [Rga.new<u64>(), Rga.new<u64>(), Rga.new<u64>()]
+        let deltas: Vec<RgaDelta<u64>> = []
+        let ops = t.uint_span(1, 12)
+        for _ in 0..ops {
+            let idx = t.pick(3)
+            let name = if idx == 0 { "r0" } else if idx == 1 { "r1" } else { "r2" }
+            let action = t.pick(4)
+            let cur_len = reps[idx].len()
+            if action == 0 && cur_len > 0 {
+                let pos = t.pick(cur_len)
+                let d = (try reps[idx].delete_at(pos)).ok() ?? return false
+                deltas.push(move d)
+            } else if action == 1 {
+                let src = t.pick(3)
+                let snap = reps[src].clone()
+                reps[idx].merge(snap)
+            } else {
+                let pos = t.pick(cur_len + 1)
+                let clock = reps[idx].max_clock() + 1
+                let val = t.pick(16)
+                let id = (try LamportId.new(clock, name)).ok() ?? return false
+                let d = (try reps[idx].insert_at(pos, val, move id)).ok() ?? return false
+                deltas.push(move d)
+            }
+        }
+        let full = Rga.joined(Rga.joined(reps[0], reps[1]), reps[2])
+        let p1 = draw_permutation(mut t, deltas.len())
+        let p2 = draw_permutation(mut t, deltas.len())
+        let peer1 = Rga.new<u64>()
+        let peer2 = Rga.new<u64>()
+        let composed = RgaDelta.new<u64>()
+        for k in 0..deltas.len() {
+            peer1.merge_delta(deltas[p1[k]])
+            peer2.merge_delta(deltas[p2[k]])
+            composed.merge(deltas[p2[k]])
+        }
+        let peer3 = Rga.new<u64>()
+        peer3.merge_delta(composed)
+        peer1 == full && peer2 == full && peer3 == full
+            && peer1.to_vec() == full.to_vec()
+            && peer2.to_vec() == full.to_vec()
+    }
+}
+
+test "verify: MvRegister deltas in any order converge to full-state merge" {
+    verify.property(.{ name: "mv_delta_convergence", seed: 206, trials: 200 }) { mut t =>
+        let reps: Vec<MvRegister<u64>> = [
+            MvRegister.new<u64>(),
+            MvRegister.new<u64>(),
+            MvRegister.new<u64>(),
+        ]
+        let deltas: Vec<MvRegisterDelta<u64>> = []
+        let ops = t.uint_span(1, 12)
+        for _ in 0..ops {
+            let idx = t.pick(3)
+            let name = if idx == 0 { "r0" } else if idx == 1 { "r1" } else { "r2" }
+            let action = t.pick(4)
+            if action == 0 {
+                let d = reps[idx].clear()
+                deltas.push(move d)
+            } else if action == 1 {
+                let src = t.pick(3)
+                let snap = reps[src].clone()
+                reps[idx].merge(snap)
+            } else {
+                let val = t.pick(16)
+                let d = (try reps[idx].set(name, val)).ok() ?? return false
+                deltas.push(move d)
+            }
+        }
+        let full = MvRegister.joined(MvRegister.joined(reps[0], reps[1]), reps[2])
+        let p1 = draw_permutation(mut t, deltas.len())
+        let p2 = draw_permutation(mut t, deltas.len())
+        let peer1 = MvRegister.new<u64>()
+        let peer2 = MvRegister.new<u64>()
+        for k in 0..deltas.len() {
+            peer1.merge_delta(deltas[p1[k]])
+            peer2.merge_delta(deltas[p2[k]])
+        }
+        peer1 == full && peer2 == full && peer1.values() == full.values()
+    }
+}
+
+// ===========================================================================
+// 3. Differential verification (`verify.compare`): delta gossip vs full-state oracle
+// ===========================================================================
+
+@derive(Show)
+priv struct RgaHistory {
+    priv ops: Vec<(u64, u64, u64)>, // (replica_idx, kind_and_pos, val)
+}
+
+test "verify: compare RGA delta-batched replication against full-state all-pairs merge" {
+    verify.compare<RgaHistory, Vec<u64>>(
+        .{ name: "rga_delta_vs_full", seed: 301, trials: 120, shrink_replays: 256 },
+        { mut t: std.Tape =>
+            let n = t.pick(10)
+            let ops: Vec<(u64, u64, u64)> = []
+            for _ in 0..n {
+                let rep = t.pick(2)
+                let kind = t.pick(5) // 0=delete, 1=sync, 2..4=insert
+                let val = t.pick(20)
+                ops.push((rep, kind, val))
+            }
+            RgaHistory { ops }
+        },
+        { h: RgaHistory =>
+            // Delta-batched execution: collect deltas and apply in reverse order.
+            let a = Rga.new<u64>()
+            let b = Rga.new<u64>()
+            let batch = RgaDelta.new<u64>()
+            for op in h.ops {
+                let (rep, kind, val) = op
+                if kind == 1 {
+                    let a_snap = a.clone()
+                    let b_snap = b.clone()
+                    a.merge(b_snap)
+                    b.merge(a_snap)
+                } else if rep == 0 {
+                    if kind == 0 && a.len() > 0 {
+                        if (try a.delete_at(val % a.len())).ok() is .Some(d) {
+                            batch.merge(d)
+                        }
+                    } else {
+                        let pos = val % (a.len() + 1)
+                        if (try LamportId.new(a.max_clock() + 1, "a")).ok() is .Some(id) {
+                            if (try a.insert_at(pos, val, move id)).ok() is .Some(d) {
+                                batch.merge(d)
+                            }
+                        }
+                    }
+                } else {
+                    if kind == 0 && b.len() > 0 {
+                        if (try b.delete_at(val % b.len())).ok() is .Some(d) {
+                            batch.merge(d)
+                        }
+                    } else {
+                        let pos = val % (b.len() + 1)
+                        if (try LamportId.new(b.max_clock() + 1, "b")).ok() is .Some(id) {
+                            if (try b.insert_at(pos, val, move id)).ok() is .Some(d) {
+                                batch.merge(d)
+                            }
+                        }
+                    }
+                }
+            }
+            let out = Rga.new<u64>()
+            out.merge_delta(batch)
+            out.to_vec()
+        },
+        { h: RgaHistory =>
+            // Oracle: full-state merge of both replicas at the end.
+            let a = Rga.new<u64>()
+            let b = Rga.new<u64>()
+            for op in h.ops {
+                let (rep, kind, val) = op
+                if kind == 1 {
+                    let a_snap = a.clone()
+                    let b_snap = b.clone()
+                    a.merge(b_snap)
+                    b.merge(a_snap)
+                } else if rep == 0 {
+                    if kind == 0 && a.len() > 0 {
+                        let _ = try a.delete_at(val % a.len())
+                    } else {
+                        let pos = val % (a.len() + 1)
+                        if (try LamportId.new(a.max_clock() + 1, "a")).ok() is .Some(id) {
+                            let _ = try a.insert_at(pos, val, move id)
+                        }
+                    }
+                } else {
+                    if kind == 0 && b.len() > 0 {
+                        let _ = try b.delete_at(val % b.len())
+                    } else {
+                        let pos = val % (b.len() + 1)
+                        if (try LamportId.new(b.max_clock() + 1, "b")).ok() is .Some(id) {
+                            let _ = try b.insert_at(pos, val, move id)
+                        }
+                    }
+                }
+            }
+            Rga.joined(a, b).to_vec()
+        },
+    )
+}
+
+// ===========================================================================
+// 4. Exhaustive BFS Model Checking (`verify.spec` + `Spec.explore`)
+// ===========================================================================
+
+/// Bounded 3-replica GCounter network state (each replica holds a 3-slot vector).
+@derive(Copy, Eq, Ord, Hash)
+priv struct GNetState {
+    priv r0: [u8; 3],
+    priv r1: [u8; 3],
+    priv r2: [u8; 3],
+    priv total_incs: u8,
+}
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum GNetAct {
+    Inc { rep: u64 },
+    GossipFull { from: u64, to: u64 },
+    GossipDelta { from: u64, to: u64 },
+}
+
+@derive(Copy)
+priv struct GNetModel {
+    priv max_per_rep: u8,
+}
+
+priv fn vec3_to_gcounter(v: [u8; 3]) -> GCounter {
+    let entries: Vec<GCounterEntry> = []
+    if v[0] > 0u8 { entries.push(GCounterEntry { replica: "r0", count: v[0].to_u64() }) }
+    if v[1] > 0u8 { entries.push(GCounterEntry { replica: "r1", count: v[1].to_u64() }) }
+    if v[2] > 0u8 { entries.push(GCounterEntry { replica: "r2", count: v[2].to_u64() }) }
+    (try GCounter.from_entries(entries)).ok() ?? GCounter.new()
+}
+
+priv fn gcounter_to_vec3(c: GCounter) -> [u8; 3] {
+    [
+        c.replica_value("r0").to_u8(),
+        c.replica_value("r1").to_u8(),
+        c.replica_value("r2").to_u8(),
+    ]
+}
+
+priv fn gnet_get(s: GNetState, idx: u64) -> [u8; 3] {
+    if idx == 0 { s.r0 } else if idx == 1 { s.r1 } else { s.r2 }
+}
+
+priv fn gnet_set(s: GNetState, idx: u64, v: [u8; 3]) -> GNetState {
+    if idx == 0 {
+        GNetState { r0: v, ..s }
+    } else if idx == 1 {
+        GNetState { r1: v, ..s }
+    } else {
+        GNetState { r2: v, ..s }
+    }
+}
+
+impl verify.Model<GNetState, GNetAct> for GNetModel {
+    fn init(_m: Self, mut out: Vec<GNetState>) {
+        out.push(GNetState {
+            r0: [0u8, 0u8, 0u8],
+            r1: [0u8, 0u8, 0u8],
+            r2: [0u8, 0u8, 0u8],
+            total_incs: 0u8,
+        })
+    }
+
+    fn actions(m: Self, s: GNetState, mut out: Vec<GNetAct>) {
+        if s.r0[0] < m.max_per_rep { out.push(.Inc { rep: 0 }) }
+        if s.r1[1] < m.max_per_rep { out.push(.Inc { rep: 1 }) }
+        if s.r2[2] < m.max_per_rep { out.push(.Inc { rep: 2 }) }
+        out.push(.GossipFull { from: 0, to: 1 })
+        out.push(.GossipFull { from: 1, to: 2 })
+        out.push(.GossipFull { from: 2, to: 0 })
+        out.push(.GossipDelta { from: 0, to: 2 })
+        out.push(.GossipDelta { from: 1, to: 0 })
+        out.push(.GossipDelta { from: 2, to: 1 })
+    }
+
+    fn step(_m: Self, s: GNetState, a: GNetAct) -> Option<GNetState> {
+        match a {
+            .Inc { rep } => {
+                let c = vec3_to_gcounter(gnet_get(s, rep))
+                let name = if rep == 0 { "r0" } else if rep == 1 { "r1" } else { "r2" }
+                let _ = (try c.inc(name)).ok()?
+                let ns = gnet_set(s, rep, gcounter_to_vec3(c))
+                .Some(GNetState { total_incs: s.total_incs + 1u8, ..ns })
+            },
+            .GossipFull { from, to } => {
+                let src = vec3_to_gcounter(gnet_get(s, from))
+                let dst = vec3_to_gcounter(gnet_get(s, to))
+                dst.merge(src)
+                .Some(gnet_set(s, to, gcounter_to_vec3(dst)))
+            },
+            .GossipDelta { from, to } => {
+                let src = vec3_to_gcounter(gnet_get(s, from))
+                let dst = vec3_to_gcounter(gnet_get(s, to))
+                dst.merge_delta(src.to_delta())
+                .Some(gnet_set(s, to, gcounter_to_vec3(dst)))
+            },
+        }
+    }
+
+    fn check(_m: Self, s: GNetState, mut out: Vec<verify.FailureId>) {
+        let c0 = vec3_to_gcounter(s.r0)
+        let c1 = vec3_to_gcounter(s.r1)
+        let c2 = vec3_to_gcounter(s.r2)
+        if !check_semilattice_axioms(
+            c0, c1, c2,
+            { x, y => GCounter.joined(x, y) },
+            { x, y => GCounter.leq(x, y) },
+        ) {
+            out.push(verify.FailureId.invariant("gcounter_net", verify.FailureKind.Custom("semilattice_violated")))
+        }
+        // Global join across all 3 replicas must ALWAYS equal exact total_incs!
+        let global = GCounter.joined(GCounter.joined(c0, c1), c2)
+        let gval = (try global.value()).ok() ?? std.u64.MAX
+        if gval != s.total_incs.to_u64() {
+            out.push(verify.FailureId.invariant("gcounter_net", verify.FailureKind.Custom("global_sum_drift")))
+        }
+        // Every individual replica must be <= global join.
+        if !GCounter.leq(c0, global) || !GCounter.leq(c1, global) || !GCounter.leq(c2, global) {
+            out.push(verify.FailureId.invariant("gcounter_net", verify.FailureKind.Custom("replica_exceeds_global")))
+        }
+    }
+}
+
+test "verify: exhaustive BFS proof of 3-replica GCounter network (monotonicity + exact SEC)" {
+    let sp = verify.spec<GNetModel, GNetState, GNetAct>(GNetModel { max_per_rep: 1u8 })
+    let explored = sp.try_explore(.{ name: "gcounter_3rep_bfs", max_states: .Some(4096), deadlock: false })
+    explored.verdict.assert_proved()
+    assert explored.verdict is .Proved { stats: .Graph { states, .. } } && states > 50
+}
+
+/// Bounded 2-replica OR-Set network state for a single key `"x"` with up to 2 dots per replica
+/// (bitmask representation of live dots & tombstones over the 4 dots: a1, a2, b1, b2).
+@derive(Copy, Eq, Ord, Hash)
+priv struct OrNetState {
+    priv a_live: u8,
+    priv a_tomb: u8,
+    priv b_live: u8,
+    priv b_tomb: u8,
+    priv a_seq: u8,
+    priv b_seq: u8,
+    // Oracle: bitmask of all dots ever added, and all dots ever explicitly removed.
+    priv all_added: u8,
+    priv all_removed: u8,
+}
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum OrNetAct {
+    AddA,
+    RemoveA,
+    AddB,
+    RemoveB,
+    SyncAtoB,
+    SyncBtoA,
+}
+
+@derive(Copy)
+priv struct OrNetModel {}
+
+priv fn dot_for_bit(bit: u8) -> Dot {
+    if bit == 0u8 { Dot { replica: "a", seq: 1 } }
+    else if bit == 1u8 { Dot { replica: "a", seq: 2 } }
+    else if bit == 2u8 { Dot { replica: "b", seq: 1 } }
+    else { Dot { replica: "b", seq: 2 } }
+}
+
+priv fn mask_to_orset(live: u8, tomb: u8) -> OrSet<str> {
+    let live_dots: Vec<Dot> = []
+    let tomb_dots: Vec<Dot> = []
+    for i in 0u8..4u8 {
+        let m: u8 = 1u8 << i
+        if (live & m) != 0u8 { live_dots.push(dot_for_bit(i)) }
+        if (tomb & m) != 0u8 { tomb_dots.push(dot_for_bit(i)) }
+    }
+    let entries: Vec<OrSetEntry<str>> = if live_dots.len() > 0 {
+        [OrSetEntry { value: "x", dots: live_dots }]
+    } else {
+        []
+    }
+    (try OrSet.from_snapshot<str>(entries, tomb_dots)).ok() ?? OrSet.new<str>()
+}
+
+priv fn orset_to_masks(s: OrSet<str>) -> (u8, u8) {
+    let live: u8 = 0u8
+    let tomb: u8 = 0u8
+    for e in s.to_entries() {
+        for d in e.dots {
+            let bit: u8 = if d.replica == "a" { (d.seq - 1).to_u8() } else { (d.seq + 1).to_u8() }
+            live = live | (1u8 << bit)
+        }
+    }
+    for d in s.to_tombstones() {
+        let bit: u8 = if d.replica == "a" { (d.seq - 1).to_u8() } else { (d.seq + 1).to_u8() }
+        tomb = tomb | (1u8 << bit)
+    }
+    (live, tomb)
+}
+
+impl verify.Model<OrNetState, OrNetAct> for OrNetModel {
+    fn init(_m: Self, mut out: Vec<OrNetState>) {
+        out.push(OrNetState {
+            a_live: 0u8, a_tomb: 0u8, b_live: 0u8, b_tomb: 0u8,
+            a_seq: 0u8, b_seq: 0u8, all_added: 0u8, all_removed: 0u8,
+        })
+    }
+
+    fn actions(_m: Self, s: OrNetState, mut out: Vec<OrNetAct>) {
+        if s.a_seq < 2u8 { out.push(.AddA) }
+        if s.a_live != 0u8 { out.push(.RemoveA) }
+        if s.b_seq < 2u8 { out.push(.AddB) }
+        if s.b_live != 0u8 { out.push(.RemoveB) }
+        out.push(.SyncAtoB)
+        out.push(.SyncBtoA)
+    }
+
+    fn step(_m: Self, s: OrNetState, a: OrNetAct) -> Option<OrNetState> {
+        let sa = mask_to_orset(s.a_live, s.a_tomb)
+        let sb = mask_to_orset(s.b_live, s.b_tomb)
+        match a {
+            .AddA => {
+                let next_seq = s.a_seq + 1u8
+                let dot = Dot { replica: "a", seq: next_seq.to_u64() }
+                let _ = (try sa.add("x", move dot)).ok()?
+                let (al, at) = orset_to_masks(sa)
+                let bit: u8 = next_seq - 1u8
+                .Some(OrNetState { a_live: al, a_tomb: at, a_seq: next_seq, all_added: s.all_added | (1u8 << bit), ..s })
+            },
+            .RemoveA => {
+                let observed = s.a_live
+                let _ = sa.remove("x")
+                let (al, at) = orset_to_masks(sa)
+                .Some(OrNetState { a_live: al, a_tomb: at, all_removed: s.all_removed | observed, ..s })
+            },
+            .AddB => {
+                let next_seq = s.b_seq + 1u8
+                let dot = Dot { replica: "b", seq: next_seq.to_u64() }
+                let _ = (try sb.add("x", move dot)).ok()?
+                let (bl, bt) = orset_to_masks(sb)
+                let bit: u8 = next_seq + 1u8
+                .Some(OrNetState { b_live: bl, b_tomb: bt, b_seq: next_seq, all_added: s.all_added | (1u8 << bit), ..s })
+            },
+            .RemoveB => {
+                let observed = s.b_live
+                let _ = sb.remove("x")
+                let (bl, bt) = orset_to_masks(sb)
+                .Some(OrNetState { b_live: bl, b_tomb: bt, all_removed: s.all_removed | observed, ..s })
+            },
+            .SyncAtoB => {
+                sb.merge_delta(sa.to_delta())
+                let (bl, bt) = orset_to_masks(sb)
+                .Some(OrNetState { b_live: bl, b_tomb: bt, ..s })
+            },
+            .SyncBtoA => {
+                sa.merge(sb)
+                let (al, at) = orset_to_masks(sa)
+                .Some(OrNetState { a_live: al, a_tomb: at, ..s })
+            },
+        }
+    }
+
+    fn check(_m: Self, s: OrNetState, mut out: Vec<verify.FailureId>) {
+        let sa = mask_to_orset(s.a_live, s.a_tomb)
+        let sb = mask_to_orset(s.b_live, s.b_tomb)
+        let empty = OrSet.new<str>()
+        if !check_semilattice_axioms(
+            sa, sb, empty,
+            { x, y => OrSet.joined(x, y) },
+            { x, y => OrSet.leq(x, y) },
+        ) {
+            out.push(verify.FailureId.invariant("orset_net", verify.FailureKind.Custom("semilattice_violated")))
+        }
+        // Global join must match the exact mathematical add-wins oracle:
+        // "x" is present iff (all_added & ~all_removed) != 0!
+        let joined = OrSet.joined(sa, sb)
+        let expected_present: bool = (s.all_added & (~s.all_removed)) != 0u8
+        if joined.contains("x") != expected_present {
+            out.push(verify.FailureId.invariant("orset_net", verify.FailureKind.Custom("add_wins_oracle_mismatch")))
+        }
+        // Canonical invariant: live and tombstones are always disjoint.
+        if (s.a_live & s.a_tomb) != 0u8 || (s.b_live & s.b_tomb) != 0u8 {
+            out.push(verify.FailureId.invariant("orset_net", verify.FailureKind.Custom("live_tomb_overlap")))
+        }
+    }
+}
+
+test "verify: exhaustive BFS proof of 2-replica OrSet network (add-wins oracle + semilattice)" {
+    let sp = verify.spec<OrNetModel, OrNetState, OrNetAct>(OrNetModel {})
+    let explored = sp.try_explore(.{ name: "orset_2rep_bfs", max_states: .Some(8192), deadlock: false })
+    explored.verdict.assert_proved()
+    assert explored.verdict is .Proved { stats: .Graph { states, .. } } && states > 50
+}
+
+/// Bounded 2-replica RGA collaborative editing network over 4 deterministic element slots:
+/// - slot 0: id=(1,"a"), after=None, val="A" (inserted by replica A at head)
+/// - slot 1: id=(2,"a"), after=Some((1,"a")), val="B" (inserted by replica A after slot 0)
+/// - slot 2: id=(1,"b"), after=None, val="X" (concurrently inserted by replica B at head!)
+/// - slot 3: id=(2,"b"), after=Some((1,"b")), val="Y" (inserted by replica B after slot 2)
+/// Bitmasks track which slots each replica has inserted/received and which it has tombstoned.
+@derive(Copy, Eq, Ord, Hash)
+priv struct RgaNetState {
+    priv a_nodes: u8,
+    priv a_tombs: u8,
+    priv b_nodes: u8,
+    priv b_tombs: u8,
+}
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum RgaNetAct {
+    InsertA0,
+    InsertA1,
+    DeleteA0,
+    InsertB0,
+    InsertB1,
+    DeleteB0,
+    SyncAtoB,
+    SyncBtoA,
+}
+
+@derive(Copy)
+priv struct RgaNetModel {}
+
+priv fn rga_slot_id(slot: u8) -> LamportId {
+    if slot == 0u8 { LamportId { clock: 1, replica: "a" } }
+    else if slot == 1u8 { LamportId { clock: 2, replica: "a" } }
+    else if slot == 2u8 { LamportId { clock: 1, replica: "b" } }
+    else { LamportId { clock: 2, replica: "b" } }
+}
+
+priv fn rga_slot_node(slot: u8) -> RgaNode<str> {
+    if slot == 0u8 {
+        RgaNode { id: rga_slot_id(0u8), after: .None, value: "A" }
+    } else if slot == 1u8 {
+        RgaNode { id: rga_slot_id(1u8), after: .Some(rga_slot_id(0u8)), value: "B" }
+    } else if slot == 2u8 {
+        RgaNode { id: rga_slot_id(2u8), after: .None, value: "X" }
+    } else {
+        RgaNode { id: rga_slot_id(3u8), after: .Some(rga_slot_id(2u8)), value: "Y" }
+    }
+}
+
+priv fn rga_id_to_slot(id: LamportId) -> u8 {
+    if id.replica == "a" { (id.clock - 1).to_u8() } else { (id.clock + 1).to_u8() }
+}
+
+priv fn masks_to_rga(nodes_mask: u8, tombs_mask: u8) -> Rga<str> {
+    let nodes: Vec<RgaNode<str>> = []
+    let tombs: Vec<LamportId> = []
+    for i in 0u8..4u8 {
+        let m: u8 = 1u8 << i
+        if (nodes_mask & m) != 0u8 { nodes.push(rga_slot_node(i)) }
+        if (tombs_mask & m) != 0u8 { tombs.push(rga_slot_id(i)) }
+    }
+    (try Rga.from_snapshot<str>(nodes, tombs)).ok() ?? Rga.new<str>()
+}
+
+priv fn rga_to_masks(r: Rga<str>) -> (u8, u8) {
+    let nm: u8 = 0u8
+    let tm: u8 = 0u8
+    for n in r.to_nodes() {
+        nm = nm | (1u8 << rga_id_to_slot(n.id))
+    }
+    for tid in r.to_tombstones() {
+        tm = tm | (1u8 << rga_id_to_slot(tid))
+    }
+    (nm, tm)
+}
+
+impl verify.Model<RgaNetState, RgaNetAct> for RgaNetModel {
+    fn init(_m: Self, mut out: Vec<RgaNetState>) {
+        out.push(RgaNetState { a_nodes: 0u8, a_tombs: 0u8, b_nodes: 0u8, b_tombs: 0u8 })
+    }
+
+    fn actions(_m: Self, s: RgaNetState, mut out: Vec<RgaNetAct>) {
+        if (s.a_nodes & 1u8) == 0u8 { out.push(.InsertA0) }
+        if (s.a_nodes & 1u8) != 0u8 && (s.a_nodes & 2u8) == 0u8 { out.push(.InsertA1) }
+        if (s.a_nodes & 1u8) != 0u8 && (s.a_tombs & 1u8) == 0u8 { out.push(.DeleteA0) }
+        if (s.b_nodes & 4u8) == 0u8 { out.push(.InsertB0) }
+        if (s.b_nodes & 4u8) != 0u8 && (s.b_nodes & 8u8) == 0u8 { out.push(.InsertB1) }
+        if (s.b_nodes & 4u8) != 0u8 && (s.b_tombs & 4u8) == 0u8 { out.push(.DeleteB0) }
+        out.push(.SyncAtoB)
+        out.push(.SyncBtoA)
+    }
+
+    fn step(_m: Self, s: RgaNetState, a: RgaNetAct) -> Option<RgaNetState> {
+        let ra = masks_to_rga(s.a_nodes, s.a_tombs)
+        let rb = masks_to_rga(s.b_nodes, s.b_tombs)
+        match a {
+            .InsertA0 => {
+                let _ = (try ra.insert_after(.None, "A", rga_slot_id(0u8))).ok()?
+                let (an, at) = rga_to_masks(ra)
+                .Some(RgaNetState { a_nodes: an, a_tombs: at, ..s })
+            },
+            .InsertA1 => {
+                let _ = (try ra.insert_after(.Some(rga_slot_id(0u8)), "B", rga_slot_id(1u8))).ok()?
+                let (an, at) = rga_to_masks(ra)
+                .Some(RgaNetState { a_nodes: an, a_tombs: at, ..s })
+            },
+            .DeleteA0 => {
+                let _ = (try ra.delete_id(rga_slot_id(0u8))).ok()?
+                let (an, at) = rga_to_masks(ra)
+                .Some(RgaNetState { a_nodes: an, a_tombs: at, ..s })
+            },
+            .InsertB0 => {
+                let _ = (try rb.insert_after(.None, "X", rga_slot_id(2u8))).ok()?
+                let (bn, bt) = rga_to_masks(rb)
+                .Some(RgaNetState { b_nodes: bn, b_tombs: bt, ..s })
+            },
+            .InsertB1 => {
+                let _ = (try rb.insert_after(.Some(rga_slot_id(2u8)), "Y", rga_slot_id(3u8))).ok()?
+                let (bn, bt) = rga_to_masks(rb)
+                .Some(RgaNetState { b_nodes: bn, b_tombs: bt, ..s })
+            },
+            .DeleteB0 => {
+                let _ = (try rb.delete_id(rga_slot_id(2u8))).ok()?
+                let (bn, bt) = rga_to_masks(rb)
+                .Some(RgaNetState { b_nodes: bn, b_tombs: bt, ..s })
+            },
+            .SyncAtoB => {
+                rb.merge_delta(ra.to_delta())
+                let (bn, bt) = rga_to_masks(rb)
+                .Some(RgaNetState { b_nodes: bn, b_tombs: bt, ..s })
+            },
+            .SyncBtoA => {
+                ra.merge(rb)
+                let (an, at) = rga_to_masks(ra)
+                .Some(RgaNetState { a_nodes: an, a_tombs: at, ..s })
+            },
+        }
+    }
+
+    fn check(_m: Self, s: RgaNetState, mut out: Vec<verify.FailureId>) {
+        let ra = masks_to_rga(s.a_nodes, s.a_tombs)
+        let rb = masks_to_rga(s.b_nodes, s.b_tombs)
+        let empty = Rga.new<str>()
+        if !check_semilattice_axioms(
+            ra, rb, empty,
+            { x, y => Rga.joined(x, y) },
+            { x, y => Rga.leq(x, y) },
+        ) {
+            out.push(verify.FailureId.invariant("rga_net", verify.FailureKind.Custom("semilattice_violated")))
+        }
+        // Global join must produce identical text regardless of merge direction, and whenever
+        // all 4 elements are inserted (no deletes), concurrent runs "XY" and "AB" never interleave!
+        let ab = Rga.joined(ra, rb)
+        let ba = Rga.joined(rb, ra)
+        if ab != ba || rga_join_str(ab) != rga_join_str(ba) {
+            out.push(verify.FailureId.invariant("rga_net", verify.FailureKind.Custom("sequence_divergence")))
+        }
+        let all_nodes: u8 = s.a_nodes | s.b_nodes
+        let all_tombs: u8 = s.a_tombs | s.b_tombs
+        if all_nodes == 15u8 && all_tombs == 0u8 && rga_join_str(ab) != "XYAB" {
+            out.push(verify.FailureId.invariant("rga_net", verify.FailureKind.Custom("run_interleaved")))
+        }
+    }
+}
+
+test "verify: exhaustive BFS proof of 2-replica Rga network (semilattice + non-interleaving SEC)" {
+    let sp = verify.spec<RgaNetModel, RgaNetState, RgaNetAct>(RgaNetModel {})
+    let explored = sp.try_explore(.{ name: "rga_2rep_bfs", max_states: .Some(8192), deadlock: false })
+    explored.verdict.assert_proved()
+    assert explored.verdict is .Proved { stats: .Graph { states, .. } } && states > 50
+}
+
+// ===========================================================================
+// 5. Fail-first mutation gate (`verify.breaks`): prove our checks catch bugs!
+// ===========================================================================
+
+/// Deliberately broken LWW join that ignores replica tie-breaking (takes left on equal timestamp).
+priv fn broken_lww_join(a: LwwRegister<u64>, b: LwwRegister<u64>) -> LwwRegister<u64> {
+    match a.entry() {
+        .None => b.clone(),
+        .Some(ae) => match b.entry() {
+            .None => a.clone(),
+            .Some(be) => if be.stamp.timestamp > ae.stamp.timestamp { b.clone() } else { a.clone() },
+        },
+    }
+}
+
+test "verify: mutation gate proves semilattice property catches non-commutative LWW merge" {
+    let mutant = verify.check(.{ name: "lww_mutant", seed: 777, trials: 100 }) { mut t =>
+        let a = draw_lww_u64(mut t)
+        let b = draw_lww_u64(mut t)
+        broken_lww_join(a, b) == broken_lww_join(b, a)
+    }
+    verify.assert_all_break([
+        verify.breaks("lww_missing_tiebreak_not_commutative", mutant, .{}),
+    ])
+}

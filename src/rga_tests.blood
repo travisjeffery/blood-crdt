@@ -1,0 +1,123 @@
+/// Unit and edge-case tests for [[Rga]] and [[RgaDelta]].
+namespace crdt
+
+test "Rga sequential typing, head insert, middle insert, and deletes" {
+    let doc = Rga.new<str>()
+    assert doc.is_empty()
+    assert doc.len() == 0
+    assert doc.max_clock() == 0
+    assert rga_join_str(doc) == ""
+
+    let _ = doc.insert_at(0, "a", LamportId.new(1, "r1")?)?
+    let _ = doc.insert_at(1, "c", LamportId.new(2, "r1")?)?
+    let _ = doc.insert_at(1, "b", LamportId.new(3, "r1")?)?
+    let _ = doc.insert_at(0, ">", LamportId.new(4, "r1")?)?
+    assert rga_join_str(doc) == ">abc"
+    assert doc.len() == 4
+    assert doc.max_clock() == 4
+    assert doc.get_cloned(2) == .Some("b")
+    assert doc.get_cloned(9) == .None
+
+    let _ = doc.delete_at(0)?
+    let _ = doc.delete_at(1)?
+    assert rga_join_str(doc) == "ac"
+    assert doc.len() == 2
+    assert doc.total_nodes() == 4
+    assert doc.tombstone_count() == 2
+}
+
+test "Rga concurrent inserts at the same position do not interleave runs" {
+    let a = Rga.new<str>()
+    let b = Rga.new<str>()
+
+    let d1 = a.insert_at(0, "a", LamportId.new(1, "A")?)?
+    let d2 = a.insert_at(1, "c", LamportId.new(2, "A")?)?
+    b.merge_delta(d1)
+    b.merge_delta(d2)
+    assert rga_join_str(a) == "ac" && rga_join_str(b) == "ac"
+
+    // A inserts "XY" between 'a' and 'c'; B concurrently inserts "12" between 'a' and 'c'.
+    let ax = a.insert_at(1, "X", LamportId.new(3, "A")?)?
+    let ay = a.insert_at(2, "Y", LamportId.new(4, "A")?)?
+
+    let b1 = b.insert_at(1, "1", LamportId.new(3, "B")?)?
+    let b2 = b.insert_at(2, "2", LamportId.new(4, "B")?)?
+
+    a.merge_delta(b1)
+    a.merge_delta(b2)
+    b.merge_delta(ax)
+    b.merge_delta(ay)
+
+    assert a == b
+    // (3, "B") > (3, "A"), so B's run "12" precedes A's run "XY", with zero interleaving!
+    assert rga_join_str(a) == "a12XYc"
+}
+
+test "Rga concurrent insert after a concurrently deleted parent stays attached" {
+    let a = Rga.new<str>()
+    let b = Rga.new<str>()
+    let d1 = a.insert_at(0, "x", LamportId.new(1, "A")?)?
+    b.merge_delta(d1)
+
+    // A deletes "x"; B concurrently inserts "y" after "x".
+    let del_x = a.delete_at(0)?
+    let ins_y = b.insert_at(1, "y", LamportId.new(2, "B")?)?
+
+    a.merge_delta(ins_y)
+    b.merge_delta(del_x)
+
+    assert a == b
+    assert rga_join_str(a) == "y"
+}
+
+test "Rga non-causal out-of-order deltas (child before parent, delete before insert)" {
+    let origin = Rga.new<str>()
+    let d1 = origin.insert_at(0, "H", LamportId.new(1, "A")?)?
+    let d2 = origin.insert_at(1, "e", LamportId.new(2, "A")?)?
+    let d3 = origin.insert_at(2, "y", LamportId.new(3, "A")?)?
+    let d4 = origin.delete_at(1)? // delete "e"
+
+    // Apply in completely reversed non-causal order: delete, then 'y', then 'e', then 'H'!
+    let peer = Rga.new<str>()
+    peer.merge_delta(d4)
+    peer.merge_delta(d3)
+    peer.merge_delta(d2)
+    peer.merge_delta(d1)
+
+    assert peer == origin
+    assert rga_join_str(peer) == "Hy"
+}
+
+test "Rga typed validation errors and cyclic snapshot termination" {
+    let r = Rga.new<u64>()
+    assert (try r.insert_at(1, 10u64, LamportId.new(1, "a")?)) == .Err(Error.IndexOutOfRange { index: 1, len: 0 })
+    assert (try r.delete_at(0)) == .Err(Error.IndexOutOfRange { index: 0, len: 0 })
+
+    let missing = LamportId.new(9, "z")?
+    assert (try r.insert_after(.Some(missing.clone()), 10u64, LamportId.new(1, "a")?)) == .Err(Error.UnknownId { id: missing.clone() })
+    assert (try r.delete_id(missing.clone())) == .Err(Error.UnknownId { id: missing })
+
+    let id1 = LamportId.new(1, "a")?
+    let _ = r.insert_at(0, 10u64, id1.clone())?
+    assert (try r.insert_at(1, 20u64, id1.clone())) == .Err(Error.DuplicateId { id: id1 })
+
+    assert (try LamportId.new(0, "a")) == .Err(Error.ZeroClock)
+    assert (try LamportId.new(1, "")) == .Err(Error.EmptyReplica)
+
+    // Snapshot round-trip
+    let snap = Rga.from_snapshot(r.to_nodes(), r.to_tombstones())?
+    assert snap == r
+
+    // Degenerate cyclic parent pointers in an untrusted snapshot still terminate cleanly.
+    let c1 = LamportId.new(1, "a")?
+    let c2 = LamportId.new(2, "a")?
+    let cyclic = Rga.from_snapshot<u64>(
+        [
+            RgaNode { id: c1.clone(), after: .Some(c2.clone()), value: 1u64 },
+            RgaNode { id: c2.clone(), after: .Some(c1.clone()), value: 2u64 },
+        ],
+        [],
+    )?
+    assert cyclic.len() == 0
+    assert cyclic.total_nodes() == 2
+}

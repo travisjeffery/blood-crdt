@@ -1,0 +1,13 @@
+/// `blood-crdt`: pure-Blood state- and delta-state Conflict-free Replicated Data Types
+/// (GCounter, PNCounter, LWW-Register, OR-Set, RGA, MV-Register) with `pkg/verify`
+/// algebraic semilattice and convergence proofs. Zero `unsafe`, `caps: []`.
+Package {
+    name: "blood-crdt"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    test_caps: []
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

@@ -1,0 +1,345 @@
+/// State-based and delta-state Multi-Value Register (`MvRegister<T>`).
+///
+/// Unlike [[LwwRegister]], concurrent writes are preserved as sibling values rather than discarded.
+/// Once a replica merges concurrent writes and issues a subsequent `set`, the new write causally
+/// dominates all previously observed values and collapses the register back to a single value.
+///
+/// Canonical invariant:
+/// - `clock` omits zero entries.
+/// - Every active `(dot, value)` in `entries` satisfies `1 <= dot.seq <= clock[dot.replica]`.
+namespace crdt
+
+/// Plain-data `(dot, value)` record for serializing or inspecting an [[MvRegister]].
+@derive(Eq, Ord, Hash, Show)
+pub struct MvEntry<T> {
+    pub dot: Dot,
+    pub value: T,
+}
+
+/// A Multi-Value Register preserving concurrent sibling writes via a causal version vector.
+@derive(Eq, Show)
+pub struct MvRegister<T> {
+    priv entries: Map<Dot, T>,
+    priv clock: Map<str, u64>,
+}
+
+/// A delta for [[MvRegister]], carrying active write entries together with the causal context
+/// required to supersede dominated values on remote replicas.
+@derive(Eq, Show)
+pub struct MvRegisterDelta<T> {
+    priv entries: Map<Dot, T>,
+    priv clock: Map<str, u64>,
+}
+
+/// Creates an empty [[MvRegister]] (bottom element of the semilattice).
+pub fn MvRegister.new<T>() -> MvRegister<T> {
+    MvRegister { entries: Map.new(), clock: Map.new() }
+}
+
+/// Reconstructs an [[MvRegister]] from plain-data entries and version-vector clock slots.
+///
+/// Ensures the causal invariant by advancing `clock[dot.replica]` to at least `dot.seq` for each
+/// entry. Fails with [[Error.EmptyReplica]] or [[Error.ZeroClock]] if any identifier is invalid.
+pub fn MvRegister.from_snapshot<T: std.Ord + std.Clone + Storable>(
+    entries: Vec<MvEntry<T>>,
+    clock: Vec<GCounterEntry>,
+) -> MvRegister<T> fails { Error } {
+    let r = MvRegister.new<T>()
+    for c in clock {
+        validate_replica(c.replica)?
+        gcounter_merge_slot(mut r.clock, c.replica, c.count)
+    }
+    for e in entries {
+        validate_replica(e.dot.replica)?
+        validate_clock(e.dot.seq)?
+        gcounter_merge_slot(mut r.clock, e.dot.replica, e.dot.seq)
+        mv_merge_entry_slot(mut r.entries, e.dot.clone(), e.value.clone())
+    }
+    r
+}
+
+/// Returns `true` if no values are currently stored.
+pub fn MvRegister.is_empty<T>(r: MvRegister<T>) -> bool {
+    r.entries.len() == 0
+}
+
+/// Returns the number of concurrent sibling values currently stored (`0` if empty, `1` if
+/// converged without unresolved conflicts, `> 1` if concurrent writes are present).
+pub fn MvRegister.len<T>(r: MvRegister<T>) -> u64 {
+    r.entries.len()
+}
+
+/// Returns all currently active sibling values sorted deterministically in ascending order.
+pub fn MvRegister.values<T: std.Ord + std.Clone + Storable>(r: MvRegister<T>) -> Vec<T> {
+    let out = r.entries.values()
+    out.sort_by { a, b => a.cmp(b) }
+    out
+}
+
+/// Returns all active `(dot, value)` entries sorted deterministically by `dot`.
+pub fn MvRegister.to_entries<T: std.Clone + Storable>(r: MvRegister<T>) -> Vec<MvEntry<T>> {
+    mv_entries_sorted(r.entries)
+}
+
+/// Returns the version vector entries sorted deterministically by replica ID.
+pub fn MvRegister.to_clock<T>(r: MvRegister<T>) -> Vec<GCounterEntry> {
+    map_to_gcounter_entries(r.clock)
+}
+
+/// Writes `value` from `replica`, advancing `clock[replica]` by 1, superseding all previously
+/// observed values in `r`, and returning the corresponding [[MvRegisterDelta]].
+///
+/// Fails with [[Error.EmptyReplica]] if `replica` is empty or [[Error.Overflow]] if
+/// `clock[replica]` is already `u64.MAX`.
+pub fn MvRegister.set<T: std.Clone + Storable>(
+    mut r: MvRegister<T>,
+    replica: str,
+    move value: T,
+) -> MvRegisterDelta<T> fails { Error } {
+    validate_replica(replica)?
+    let cur: u64 = mv_clock_get(r.clock, replica)
+    if cur == std.u64.MAX {
+        fail Error.Overflow
+    }
+    let next_seq: u64 = cur + 1
+    gcounter_merge_slot(mut r.clock, replica, next_seq)
+    let dot = Dot { replica: replica.clone(), seq: next_seq }
+    let next_entries: Map<Dot, T> = Map.new()
+    next_entries.insert(dot.clone(), value.clone())
+    r.entries = next_entries
+    let delta_entries: Map<Dot, T> = Map.new()
+    delta_entries.insert(move dot, move value)
+    MvRegisterDelta { entries: delta_entries, clock: r.clock.clone() }
+}
+
+/// Clears all currently observed values on this replica while preserving causal history so
+/// previously observed writes do not resurrect on merge.
+pub fn MvRegister.clear<T>(mut r: MvRegister<T>) -> MvRegisterDelta<T> {
+    r.entries = Map.new()
+    MvRegisterDelta { entries: Map.new(), clock: r.clock.clone() }
+}
+
+/// Merges `other` into `r` in place.
+pub fn MvRegister.merge<T: std.Ord + std.Clone + Storable>(mut r: MvRegister<T>, other: MvRegister<T>) {
+    let (entries, clock) = mv_join_parts(r.entries, r.clock, other.entries, other.clock)
+    r.entries = entries
+    r.clock = clock
+}
+
+/// Merges an [[MvRegisterDelta]] into `r` in place.
+pub fn MvRegister.merge_delta<T: std.Ord + std.Clone + Storable>(
+    mut r: MvRegister<T>,
+    delta: MvRegisterDelta<T>,
+) {
+    let (entries, clock) = mv_join_parts(r.entries, r.clock, delta.entries, delta.clock)
+    r.entries = entries
+    r.clock = clock
+}
+
+/// Returns the join of `a` and `b`.
+pub fn MvRegister.joined<T: std.Ord + std.Clone + Storable>(
+    a: MvRegister<T>,
+    b: MvRegister<T>,
+) -> MvRegister<T> {
+    let (entries, clock) = mv_join_parts(a.entries, a.clock, b.entries, b.clock)
+    MvRegister { entries, clock }
+}
+
+/// Returns `true` iff `a <= b` in the semilattice partial order.
+pub fn MvRegister.leq<T: std.Ord + std.Clone + Storable>(a: MvRegister<T>, b: MvRegister<T>) -> bool {
+    mv_parts_leq(a.entries, a.clock, b.entries, b.clock)
+}
+
+/// Converts this register into an [[MvRegisterDelta]] for full-state sync.
+pub fn MvRegister.to_delta<T: std.Clone + Storable>(r: MvRegister<T>) -> MvRegisterDelta<T> {
+    MvRegisterDelta { entries: r.entries.clone(), clock: r.clock.clone() }
+}
+
+impl<T: std.Ord + std.Clone + Storable> JoinSemilattice for MvRegister<T> {
+    fn join(a: Self, b: Self) -> Self {
+        MvRegister.joined(a, b)
+    }
+
+    fn leq(a: Self, b: Self) -> bool {
+        MvRegister.leq(a, b)
+    }
+}
+
+/// Creates an empty [[MvRegisterDelta]].
+pub fn MvRegisterDelta.new<T>() -> MvRegisterDelta<T> {
+    MvRegisterDelta { entries: Map.new(), clock: Map.new() }
+}
+
+/// Reconstructs an [[MvRegisterDelta]] from plain-data entries and clock slots.
+pub fn MvRegisterDelta.from_snapshot<T: std.Ord + std.Clone + Storable>(
+    entries: Vec<MvEntry<T>>,
+    clock: Vec<GCounterEntry>,
+) -> MvRegisterDelta<T> fails { Error } {
+    let r = MvRegister.from_snapshot(entries, clock)?
+    MvRegisterDelta { entries: r.entries, clock: r.clock }
+}
+
+/// Returns `true` if this delta carries neither active entries nor clock knowledge.
+pub fn MvRegisterDelta.is_empty<T>(d: MvRegisterDelta<T>) -> bool {
+    d.entries.len() == 0 && d.clock.len() == 0
+}
+
+/// Returns all active `(dot, value)` entries in this delta sorted deterministically by `dot`.
+pub fn MvRegisterDelta.to_entries<T: std.Clone + Storable>(d: MvRegisterDelta<T>) -> Vec<MvEntry<T>> {
+    mv_entries_sorted(d.entries)
+}
+
+/// Returns the version vector entries in this delta sorted deterministically by replica ID.
+pub fn MvRegisterDelta.to_clock<T>(d: MvRegisterDelta<T>) -> Vec<GCounterEntry> {
+    map_to_gcounter_entries(d.clock)
+}
+
+/// Composes `other` into `d` in place.
+pub fn MvRegisterDelta.merge<T: std.Ord + std.Clone + Storable>(
+    mut d: MvRegisterDelta<T>,
+    other: MvRegisterDelta<T>,
+) {
+    let (entries, clock) = mv_join_parts(d.entries, d.clock, other.entries, other.clock)
+    d.entries = entries
+    d.clock = clock
+}
+
+/// Returns the join of two [[MvRegisterDelta]] values.
+pub fn MvRegisterDelta.joined<T: std.Ord + std.Clone + Storable>(
+    a: MvRegisterDelta<T>,
+    b: MvRegisterDelta<T>,
+) -> MvRegisterDelta<T> {
+    let (entries, clock) = mv_join_parts(a.entries, a.clock, b.entries, b.clock)
+    MvRegisterDelta { entries, clock }
+}
+
+/// Returns `true` iff `a <= b` in the delta semilattice order.
+pub fn MvRegisterDelta.leq<T: std.Ord + std.Clone + Storable>(a: MvRegisterDelta<T>, b: MvRegisterDelta<T>) -> bool {
+    mv_parts_leq(a.entries, a.clock, b.entries, b.clock)
+}
+
+impl<T: std.Ord + std.Clone + Storable> JoinSemilattice for MvRegisterDelta<T> {
+    fn join(a: Self, b: Self) -> Self {
+        MvRegisterDelta.joined(a, b)
+    }
+
+    fn leq(a: Self, b: Self) -> bool {
+        MvRegisterDelta.leq(a, b)
+    }
+}
+
+priv fn mv_clock_get(clock: Map<str, u64>, replica: str) -> u64 {
+    clock.get_cloned(replica) ?? 0
+}
+
+priv fn mv_merge_entry_slot<T: std.Ord + std.Clone + Storable>(
+    mut dst: Map<Dot, T>,
+    move dot: Dot,
+    move val: T,
+) {
+    match dst.get_cloned(dot) {
+        .Some(cur) => {
+            if val.cmp(cur) is .Greater {
+                dst.insert(move dot, move val)
+            }
+        },
+        .None => dst.insert(move dot, move val),
+    }
+}
+
+priv fn mv_join_parts<T: std.Ord + std.Clone + Storable>(
+    a_entries: Map<Dot, T>,
+    a_clock: Map<str, u64>,
+    b_entries: Map<Dot, T>,
+    b_clock: Map<str, u64>,
+) -> (Map<Dot, T>, Map<str, u64>) {
+    let out_entries: Map<Dot, T> = Map.new()
+
+    // Keep entry `(dot, val)` from `a` if present in `b` (join values deterministically) or if
+    // `dot` has not yet been causally observed by `b`.
+    let aks = a_entries.keys()
+    let avs = a_entries.values()
+    for i in 0..aks.len() {
+        let dot = aks[i].clone()
+        match b_entries.get_cloned(dot) {
+            .Some(bv) => {
+                let winner = if bv.cmp(avs[i]) is .Greater { bv } else { avs[i].clone() }
+                out_entries.insert(move dot, move winner)
+            },
+            .None => {
+                if dot.seq > mv_clock_get(b_clock, dot.replica) {
+                    out_entries.insert(move dot, avs[i].clone())
+                }
+            },
+        }
+    }
+
+    // Keep entry `(dot, val)` from `b` if absent in `a` and not causally observed by `a`.
+    let bks = b_entries.keys()
+    let bvs = b_entries.values()
+    for i in 0..bks.len() {
+        let dot = bks[i].clone()
+        if a_entries.contains(dot) { continue }
+        if dot.seq > mv_clock_get(a_clock, dot.replica) {
+            out_entries.insert(move dot, bvs[i].clone())
+        }
+    }
+
+    // Pointwise max of causal clocks.
+    let out_clock = a_clock.clone()
+    gcounter_merge_maps(mut out_clock, b_clock)
+    (out_entries, out_clock)
+}
+
+priv fn mv_parts_leq<T: std.Ord + std.Clone + Storable>(
+    a_entries: Map<Dot, T>,
+    a_clock: Map<str, u64>,
+    b_entries: Map<Dot, T>,
+    b_clock: Map<str, u64>,
+) -> bool {
+    if !gcounter_maps_leq(a_clock, b_clock) {
+        return false
+    }
+    // Every dot in `b_entries` that `a` already observed (`dot.seq <= a_clock[r]`) must not be
+    // dropped by `a`: i.e., it must also be in `a_entries` with `a_val <= b_val`.
+    let bks = b_entries.keys_view()
+    let bvs = b_entries.values_view()
+    for i in 0..bks.len() {
+        let dot = bks[i]
+        if dot.seq <= mv_clock_get(a_clock, dot.replica) {
+            match a_entries.get_cloned(dot) {
+                .Some(av) => {
+                    if av.cmp(bvs[i]) is .Greater {
+                        return false
+                    }
+                },
+                .None => return false,
+            }
+        }
+    }
+    // Every dot in `a_entries` must either be superseded in `b` (already guaranteed since
+    // `a_clock <= b_clock` implies `dot.seq <= b_clock[r]`, so absent in `b_entries` means
+    // superseded!) OR present in `b_entries` with `a_val <= b_val`.
+    let aks = a_entries.keys_view()
+    let avs = a_entries.values_view()
+    for i in 0..aks.len() {
+        let dot = aks[i]
+        if b_entries.get_cloned(dot) is .Some(bv) {
+            if avs[i].cmp(bv) is .Greater {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn mv_entries_sorted<T: std.Clone + Storable>(m: Map<Dot, T>) -> Vec<MvEntry<T>> {
+    let ks = m.keys()
+    let vs = m.values()
+    let out: Vec<MvEntry<T>> = []
+    for i in 0..ks.len() {
+        out.push(MvEntry { dot: ks[i].clone(), value: vs[i].clone() })
+    }
+    out.sort_by { a, b => a.dot.cmp(b.dot) }
+    out
+}

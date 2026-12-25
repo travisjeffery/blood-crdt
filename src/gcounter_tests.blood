@@ -1,0 +1,122 @@
+/// Unit and edge-case tests for [[GCounter]] and [[GCounterDelta]].
+namespace crdt
+
+test "GCounter empty state and basic increments" {
+    let c = GCounter.new()
+    assert c.is_empty()
+    assert c.replica_count() == 0
+    assert c.replica_value("a") == 0
+    assert c.value()? == 0
+    assert c.value_saturating() == 0
+
+    let d0 = c.increment("a", 0)?
+    assert d0.is_empty()
+    assert c.is_empty()
+
+    let d1 = c.inc("a")?
+    assert !d1.is_empty()
+    assert c.replica_value("a") == 1
+    assert c.value()? == 1
+
+    let d2 = c.increment("a", 4)?
+    assert c.replica_value("a") == 5
+    assert c.value()? == 5
+    assert c.replica_count() == 1
+    assert GCounterDelta.leq(d1, d2)
+}
+
+test "GCounter concurrent increments and delta convergence" {
+    let a = GCounter.new()
+    let b = GCounter.new()
+    let c = GCounter.new()
+
+    let da1 = a.increment("a", 3)?
+    let da2 = a.increment("a", 2)?
+    let db1 = b.increment("b", 7)?
+    let dc1 = c.increment("c", 11)?
+
+    // Compose deltas in different orders and apply to fresh replicas.
+    let batch_ab = GCounterDelta.joined(da1, db1)
+    batch_ab.merge(da2)
+    batch_ab.merge(dc1)
+
+    let from_deltas = GCounter.new()
+    from_deltas.merge_delta(dc1)
+    from_deltas.merge_delta(da1)
+    from_deltas.merge_delta(db1)
+    from_deltas.merge_delta(da2)
+
+    let from_batch = GCounter.new()
+    from_batch.merge_delta(batch_ab)
+
+    let from_full = GCounter.joined(GCounter.joined(a, b), c)
+
+    assert from_deltas == from_full
+    assert from_batch == from_full
+    assert from_full.value()? == 23
+    assert from_full.replica_value("a") == 5
+    assert from_full.replica_value("b") == 7
+    assert from_full.replica_value("c") == 11
+}
+
+test "GCounter snapshot round-trip and canonical zero normalization" {
+    let c = GCounter.from_entries([
+        GCounterEntry { replica: "z", count: 2 },
+        GCounterEntry { replica: "a", count: 0 },
+        GCounterEntry { replica: "b", count: 5 },
+        GCounterEntry { replica: "b", count: 3 },
+        GCounterEntry { replica: "b", count: 9 },
+    ])?
+    assert c.replica_count() == 2
+    assert c.replica_value("a") == 0
+    assert c.replica_value("b") == 9
+    assert c.replica_value("z") == 2
+
+    let entries = c.to_entries()
+    assert entries.len() == 2
+    assert entries[0] == GCounterEntry { replica: "b", count: 9 }
+    assert entries[1] == GCounterEntry { replica: "z", count: 2 }
+
+    let roundtrip = GCounter.from_entries(entries)?
+    assert roundtrip == c
+
+    // Explicit zero entry normalizes equal to empty counter.
+    let only_zero = GCounter.from_entries([GCounterEntry { replica: "x", count: 0 }])?
+    assert only_zero == GCounter.new()
+
+    // Delta round-trip via to_delta / to_entries / from_entries.
+    let d = c.to_delta()
+    let d_rt = GCounterDelta.from_entries(d.to_entries())?
+    assert d_rt == d
+}
+
+test "GCounter errors on empty replica and overflow" {
+    let c = GCounter.new()
+    let empty_err = try c.inc("")
+    assert empty_err == .Err(Error.EmptyReplica)
+
+    let snap_err = try GCounter.from_entries([GCounterEntry { replica: "", count: 1 }])
+    assert snap_err == .Err(Error.EmptyReplica)
+
+    let _ = c.increment("a", std.u64.MAX)?
+    let ov_inc = try c.inc("a")
+    assert ov_inc == .Err(Error.Overflow)
+
+    let _ = c.inc("b")?
+    let ov_val = try c.value()
+    assert ov_val == .Err(Error.Overflow)
+    assert c.value_saturating() == std.u64.MAX
+}
+
+test "GCounter JoinSemilattice trait impl" {
+    let a = GCounter.new()
+    let b = GCounter.new()
+    let _ = a.increment("a", 2)?
+    let _ = b.increment("b", 4)?
+
+    let j = JoinSemilattice.join(a, b)
+    assert JoinSemilattice.leq(a, j)
+    assert JoinSemilattice.leq(b, j)
+    assert !JoinSemilattice.leq(j, a)
+    assert j == JoinSemilattice.join(b, a)
+}

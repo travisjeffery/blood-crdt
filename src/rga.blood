@@ -1,0 +1,501 @@
+/// State-based and delta-state Replicated Growable Array (`Rga<T>`) for collaborative sequences
+/// and text editing.
+///
+/// Each element is identified by a globally unique [[LamportId]] `(clock, replica)` and linked to
+/// the element it was inserted immediately after (`after: Option<LamportId>`, where `.None` denotes
+/// the head of the sequence). Deletions record tombstones in a monotonic set.
+///
+/// The visible sequence is the deterministic iterative pre-order DFS traversal of the parent-child
+/// tree rooted at `HEAD` (`.None`), visiting children of any parent in **descending** [[LamportId]]
+/// order (higher clock first, tie-broken by lexicographically higher replica ID). Because both
+/// `nodes` and `tombstones` merge as sets/maps, concurrent inserts at the same position,
+/// concurrent deletes, and out-of-order (even non-causal) delta deliveries converge unconditionally
+/// to the exact same state and sequence.
+namespace crdt
+
+/// Plain-data representation of an inserted element in an [[Rga]].
+@derive(Eq, Ord, Hash, Show)
+pub struct RgaNode<T> {
+    pub id: LamportId,
+    pub after: Option<LamportId>,
+    pub value: T,
+}
+
+/// A Replicated Growable Array (collaborative sequence CRDT) with full-state and delta-state
+/// merging.
+@derive(Eq, Show)
+pub struct Rga<T> {
+    priv nodes: Map<LamportId, RgaNode<T>>,
+    priv tombstones: Set<LamportId>,
+}
+
+/// A minimal delta produced by local [[Rga]] insertions or deletions.
+///
+/// Deltas compose cleanly via [[RgaDelta.merge]] and converge even when delivered out of causal
+/// order (e.g., child before parent, or delete before insert).
+@derive(Eq, Show)
+pub struct RgaDelta<T> {
+    priv nodes: Map<LamportId, RgaNode<T>>,
+    priv tombstones: Set<LamportId>,
+}
+
+/// Creates an empty [[Rga]] (bottom element of the semilattice).
+pub fn Rga.new<T>() -> Rga<T> {
+    Rga { nodes: Map.new(), tombstones: Set.new() }
+}
+
+/// Reconstructs an [[Rga]] from plain-data nodes and tombstone IDs.
+///
+/// Fails with [[Error.EmptyReplica]] or [[Error.ZeroClock]] if any [[LamportId]] is invalid.
+pub fn Rga.from_snapshot<T: std.Ord + std.Clone + Storable>(
+    nodes: Vec<RgaNode<T>>,
+    tombstones: Vec<LamportId>,
+) -> Rga<T> fails { Error } {
+    let r = Rga.new<T>()
+    for n in nodes {
+        validate_lamport_id(n.id)?
+        if n.after is .Some(pid) {
+            validate_lamport_id(pid)?
+        }
+        rga_merge_node(mut r.nodes, n.clone())
+    }
+    for tid in tombstones {
+        validate_lamport_id(tid)?
+        let _ = r.tombstones.insert(tid.clone())
+    }
+    r
+}
+
+/// Returns the highest Lamport clock observed across all nodes and tombstones, or `0` if empty.
+///
+/// Callers can mint causal IDs with `LamportId.new(rga.max_clock() + 1, replica)`.
+pub fn Rga.max_clock<T>(r: Rga<T>) -> u64 {
+    let best: u64 = 0
+    let ks = r.nodes.keys_view()
+    for i in 0..ks.len() {
+        if ks[i].clock > best {
+            best = ks[i].clock
+        }
+    }
+    let ts = r.tombstones.items_view()
+    for i in 0..ts.len() {
+        if ts[i].clock > best {
+            best = ts[i].clock
+        }
+    }
+    best
+}
+
+/// Returns the total number of stored nodes (including tombstoned and not-yet-attached orphan
+/// nodes).
+pub fn Rga.total_nodes<T>(r: Rga<T>) -> u64 {
+    r.nodes.len()
+}
+
+/// Returns the number of recorded tombstones.
+pub fn Rga.tombstone_count<T>(r: Rga<T>) -> u64 {
+    r.tombstones.len()
+}
+
+/// Returns the ordered list of visible (non-tombstoned, head-reachable) element IDs.
+pub fn Rga.visible_ids<T>(r: Rga<T>) -> Vec<LamportId> {
+    rga_linearize_ids(r.nodes, r.tombstones)
+}
+
+/// Returns the number of visible elements in the sequence.
+pub fn Rga.len<T>(r: Rga<T>) -> u64 {
+    rga_linearize_ids(r.nodes, r.tombstones).len()
+}
+
+/// Returns `true` if the sequence has no visible elements.
+pub fn Rga.is_empty<T>(r: Rga<T>) -> bool {
+    r.len() == 0
+}
+
+/// Returns the visible elements in linearized sequence order.
+pub fn Rga.to_vec<T: std.Clone + Storable>(r: Rga<T>) -> Vec<T> {
+    let ids = rga_linearize_ids(r.nodes, r.tombstones)
+    let out: Vec<T> = Vec.with_capacity(ids.len())
+    for id in ids {
+        if r.nodes.get_cloned(id) is .Some(node) {
+            out.push(node.value)
+        }
+    }
+    out
+}
+
+/// Returns the visible element at `index`, or `.None` if `index >= len()`.
+pub fn Rga.get_cloned<T: std.Clone + Storable>(r: Rga<T>, index: u64) -> Option<T> {
+    let ids = rga_linearize_ids(r.nodes, r.tombstones)
+    if index >= ids.len() {
+        return .None
+    }
+    match r.nodes.get_cloned(ids[index]) {
+        .Some(node) => .Some(node.value),
+        .None => .None,
+    }
+}
+
+/// Returns the [[LamportId]] of the visible element at `index`, or `.None` if `index >= len()`.
+pub fn Rga.id_at<T>(r: Rga<T>, index: u64) -> Option<LamportId> {
+    let ids = rga_linearize_ids(r.nodes, r.tombstones)
+    if index >= ids.len() {
+        .None
+    } else {
+        .Some(ids[index].clone())
+    }
+}
+
+/// Returns all stored nodes sorted deterministically by `id` for serialization.
+pub fn Rga.to_nodes<T: std.Clone + Storable>(r: Rga<T>) -> Vec<RgaNode<T>> {
+    rga_nodes_sorted(r.nodes)
+}
+
+/// Returns all tombstone IDs sorted deterministically for serialization.
+pub fn Rga.to_tombstones<T>(r: Rga<T>) -> Vec<LamportId> {
+    rga_ids_sorted(r.tombstones)
+}
+
+/// Inserts `value` with unique `id` immediately after `after` (`.None` inserts at the head) and
+/// returns the minimal [[RgaDelta]].
+///
+/// Fails with [[Error.EmptyReplica]] or [[Error.ZeroClock]] if `id` is invalid,
+/// [[Error.DuplicateId]] if `id` already exists in `r`, or [[Error.UnknownId]] if `after` is
+/// `.Some(pid)` and `pid` does not exist in `r`.
+pub fn Rga.insert_after<T: std.Clone + Storable>(
+    mut r: Rga<T>,
+    after: Option<LamportId>,
+    move value: T,
+    move id: LamportId,
+) -> RgaDelta<T> fails { Error } {
+    validate_lamport_id(id)?
+    if r.nodes.contains(id) {
+        fail Error.DuplicateId { id }
+    }
+    if after is .Some(pid) {
+        if !r.nodes.contains(pid) {
+            fail Error.UnknownId { id: pid.clone() }
+        }
+    }
+    let node = RgaNode { id: id.clone(), after: after.clone(), value }
+    let delta_nodes: Map<LamportId, RgaNode<T>> = Map.new()
+    delta_nodes.insert(id.clone(), node.clone())
+    r.nodes.insert(move id, move node)
+    RgaDelta { nodes: delta_nodes, tombstones: Set.new() }
+}
+
+/// Inserts `value` with unique `id` at visible position `index` (`0..=len()`) and returns the
+/// minimal [[RgaDelta]].
+///
+/// Fails with [[Error.IndexOutOfRange]] if `index > len()`, [[Error.DuplicateId]] if `id` already
+/// exists, or [[Error.EmptyReplica]] / [[Error.ZeroClock]] if `id` is invalid.
+pub fn Rga.insert_at<T: std.Clone + Storable>(
+    mut r: Rga<T>,
+    index: u64,
+    move value: T,
+    move id: LamportId,
+) -> RgaDelta<T> fails { Error } {
+    let ids = rga_linearize_ids(r.nodes, r.tombstones)
+    let vis_len = ids.len()
+    if index > vis_len {
+        fail Error.IndexOutOfRange { index, len: vis_len }
+    }
+    let after: Option<LamportId> = if index == 0 {
+        .None
+    } else {
+        .Some(ids[index - 1].clone())
+    }
+    r.insert_after(after, move value, move id)?
+}
+
+/// Deletes the element identified by `id` (marking it as tombstoned) and returns the minimal
+/// [[RgaDelta]].
+///
+/// Fails with [[Error.UnknownId]] if `id` is not present in `r`. Deleting an already-tombstoned
+/// element succeeds idempotently and returns a delta containing that tombstone.
+pub fn Rga.delete_id<T>(mut r: Rga<T>, id: LamportId) -> RgaDelta<T> fails { Error } {
+    if !r.nodes.contains(id) {
+        fail Error.UnknownId { id: id.clone() }
+    }
+    let _ = r.tombstones.insert(id.clone())
+    let delta_tombs: Set<LamportId> = Set.new()
+    let _ = delta_tombs.insert(id.clone())
+    RgaDelta { nodes: Map.new(), tombstones: delta_tombs }
+}
+
+/// Deletes the visible element at `index` (`0..len()`) and returns the minimal [[RgaDelta]].
+///
+/// Fails with [[Error.IndexOutOfRange]] if `index >= len()`.
+pub fn Rga.delete_at<T>(mut r: Rga<T>, index: u64) -> RgaDelta<T> fails { Error } {
+    let ids = rga_linearize_ids(r.nodes, r.tombstones)
+    let vis_len = ids.len()
+    if index >= vis_len {
+        fail Error.IndexOutOfRange { index, len: vis_len }
+    }
+    r.delete_id(ids[index])?
+}
+
+/// Merges `other` into `r` in place.
+pub fn Rga.merge<T: std.Ord + std.Clone + Storable>(mut r: Rga<T>, other: Rga<T>) {
+    rga_merge_parts(mut r.nodes, mut r.tombstones, other.nodes, other.tombstones)
+}
+
+/// Merges an [[RgaDelta]] into `r` in place.
+pub fn Rga.merge_delta<T: std.Ord + std.Clone + Storable>(mut r: Rga<T>, delta: RgaDelta<T>) {
+    rga_merge_parts(mut r.nodes, mut r.tombstones, delta.nodes, delta.tombstones)
+}
+
+/// Returns the join of `a` and `b`.
+pub fn Rga.joined<T: std.Ord + std.Clone + Storable>(a: Rga<T>, b: Rga<T>) -> Rga<T> {
+    let out = a.clone()
+    out.merge(b)
+    out
+}
+
+/// Returns `true` iff `a <= b` in the semilattice partial order.
+pub fn Rga.leq<T: std.Ord>(a: Rga<T>, b: Rga<T>) -> bool {
+    rga_parts_leq(a.nodes, a.tombstones, b.nodes, b.tombstones)
+}
+
+/// Converts this sequence into an [[RgaDelta]] for full-state sync.
+pub fn Rga.to_delta<T: std.Clone + Storable>(r: Rga<T>) -> RgaDelta<T> {
+    RgaDelta { nodes: r.nodes.clone(), tombstones: r.tombstones.clone() }
+}
+
+/// Concatenates the visible string segments of an `Rga<str>` into a single `str`.
+pub fn rga_join_str(r: Rga<str>) -> str {
+    let parts = r.to_vec()
+    std.text.join(parts, "")
+}
+
+impl<T: std.Ord + std.Clone + Storable> JoinSemilattice for Rga<T> {
+    fn join(a: Self, b: Self) -> Self {
+        Rga.joined(a, b)
+    }
+
+    fn leq(a: Self, b: Self) -> bool {
+        Rga.leq(a, b)
+    }
+}
+
+/// Creates an empty [[RgaDelta]].
+pub fn RgaDelta.new<T>() -> RgaDelta<T> {
+    RgaDelta { nodes: Map.new(), tombstones: Set.new() }
+}
+
+/// Reconstructs an [[RgaDelta]] from plain-data nodes and tombstones.
+pub fn RgaDelta.from_snapshot<T: std.Ord + std.Clone + Storable>(
+    nodes: Vec<RgaNode<T>>,
+    tombstones: Vec<LamportId>,
+) -> RgaDelta<T> fails { Error } {
+    let r = Rga.from_snapshot(nodes, tombstones)?
+    RgaDelta { nodes: r.nodes, tombstones: r.tombstones }
+}
+
+/// Returns `true` if this delta contains neither nodes nor tombstones.
+pub fn RgaDelta.is_empty<T>(d: RgaDelta<T>) -> bool {
+    d.nodes.len() == 0 && d.tombstones.len() == 0
+}
+
+/// Returns all nodes in this delta sorted deterministically by `id`.
+pub fn RgaDelta.to_nodes<T: std.Clone + Storable>(d: RgaDelta<T>) -> Vec<RgaNode<T>> {
+    rga_nodes_sorted(d.nodes)
+}
+
+/// Returns all tombstone IDs in this delta sorted deterministically.
+pub fn RgaDelta.to_tombstones<T>(d: RgaDelta<T>) -> Vec<LamportId> {
+    rga_ids_sorted(d.tombstones)
+}
+
+/// Composes `other` into `d` in place.
+pub fn RgaDelta.merge<T: std.Ord + std.Clone + Storable>(mut d: RgaDelta<T>, other: RgaDelta<T>) {
+    rga_merge_parts(mut d.nodes, mut d.tombstones, other.nodes, other.tombstones)
+}
+
+/// Returns the join of two [[RgaDelta]] values.
+pub fn RgaDelta.joined<T: std.Ord + std.Clone + Storable>(
+    a: RgaDelta<T>,
+    b: RgaDelta<T>,
+) -> RgaDelta<T> {
+    let out = a.clone()
+    out.merge(b)
+    out
+}
+
+/// Returns `true` iff `a <= b` in the delta semilattice order.
+pub fn RgaDelta.leq<T: std.Ord>(a: RgaDelta<T>, b: RgaDelta<T>) -> bool {
+    rga_parts_leq(a.nodes, a.tombstones, b.nodes, b.tombstones)
+}
+
+impl<T: std.Ord + std.Clone + Storable> JoinSemilattice for RgaDelta<T> {
+    fn join(a: Self, b: Self) -> Self {
+        RgaDelta.joined(a, b)
+    }
+
+    fn leq(a: Self, b: Self) -> bool {
+        RgaDelta.leq(a, b)
+    }
+}
+
+priv fn validate_lamport_id(id: LamportId) fails { Error } {
+    validate_clock(id.clock)?
+    validate_replica(id.replica)?
+}
+
+/// Total order on `RgaNode<T>` for deterministic tie-breaking if the same `LamportId` is ever
+/// merged with conflicting metadata.
+priv fn rga_node_gt<T: std.Ord>(a: RgaNode<T>, b: RgaNode<T>) -> bool {
+    let ac = rga_opt_id_cmp(a.after, b.after)
+    if !(ac is .Equal) {
+        return ac is .Greater
+    }
+    a.value.cmp(b.value) is .Greater
+}
+
+priv fn rga_opt_id_cmp(a: Option<LamportId>, b: Option<LamportId>) -> Ordering {
+    match a {
+        .None => match b {
+            .None => .Equal,
+            .Some(_) => .Less,
+        },
+        .Some(ai) => match b {
+            .None => .Greater,
+            .Some(bi) => ai.cmp(bi),
+        },
+    }
+}
+
+priv fn rga_merge_node<T: std.Ord + std.Clone + Storable>(
+    mut dst: Map<LamportId, RgaNode<T>>,
+    move node: RgaNode<T>,
+) {
+    match dst.get_cloned(node.id) {
+        .Some(cur) => {
+            if rga_node_gt(node, cur) {
+                let key = node.id.clone()
+                dst.insert(move key, move node)
+            }
+        },
+        .None => {
+            let key = node.id.clone()
+            dst.insert(move key, move node)
+        },
+    }
+}
+
+priv fn rga_merge_parts<T: std.Ord + std.Clone + Storable>(
+    mut dst_nodes: Map<LamportId, RgaNode<T>>,
+    mut dst_tombs: Set<LamportId>,
+    src_nodes: Map<LamportId, RgaNode<T>>,
+    src_tombs: Set<LamportId>,
+) {
+    let svs = src_nodes.values()
+    for i in 0..svs.len() {
+        rga_merge_node(mut dst_nodes, svs[i].clone())
+    }
+    let st = src_tombs.items_view()
+    for i in 0..st.len() {
+        let _ = dst_tombs.insert(st[i].clone())
+    }
+}
+
+priv fn rga_parts_leq<T: std.Ord>(
+    a_nodes: Map<LamportId, RgaNode<T>>,
+    a_tombs: Set<LamportId>,
+    b_nodes: Map<LamportId, RgaNode<T>>,
+    b_tombs: Set<LamportId>,
+) -> bool {
+    let at = a_tombs.items_view()
+    for i in 0..at.len() {
+        if !b_tombs.contains(at[i]) {
+            return false
+        }
+    }
+    let aks = a_nodes.keys_view()
+    let avs = a_nodes.values_view()
+    for i in 0..aks.len() {
+        match b_nodes.get_view(aks[i]) {
+            .Some(bn) => {
+                if rga_node_gt(avs[i], bn) {
+                    return false
+                }
+            },
+            .None => return false,
+        }
+    }
+    true
+}
+
+/// Iterative pre-order DFS linearization of the RGA parent tree rooted at `HEAD` (`.None`).
+///
+/// Children of each parent are visited in descending `LamportId` order (highest first). A
+/// `visited` set guarantees termination even on malformed cyclic parent pointers.
+priv fn rga_linearize_ids<T>(
+    nodes: Map<LamportId, RgaNode<T>>,
+    tombstones: Set<LamportId>,
+) -> Vec<LamportId> {
+    if nodes.len() == 0 {
+        return []
+    }
+    let head_children: Vec<LamportId> = []
+    let children_map: Map<LamportId, Vec<LamportId>> = Map.new()
+    let vs = nodes.values_view()
+    for i in 0..vs.len() {
+        let n_id = vs[i].id.clone()
+        match vs[i].after {
+            .None => head_children.push(move n_id),
+            .Some(pid) => {
+                let updated = children_map.modify(pid) { mut list =>
+                    list.push(n_id.clone())
+                }
+                if !updated {
+                    let list: Vec<LamportId> = [move n_id]
+                    children_map.insert(pid.clone(), move list)
+                }
+            },
+        }
+    }
+    // Sort children ASCENDING so pushing onto our LIFO stack pops DESCENDING (highest LamportId first).
+    head_children.sort_by { a, b => a.cmp(b) }
+    let stack: Vec<LamportId> = []
+    for id in head_children {
+        stack.push(id.clone())
+    }
+    let visited: Set<LamportId> = Set.new()
+    let out: Vec<LamportId> = []
+    while (try stack.pop()).ok() is .Some(cur) {
+        if !visited.insert(cur.clone()) {
+            continue
+        }
+        if !tombstones.contains(cur) {
+            out.push(cur.clone())
+        }
+        if children_map.get_view(cur) is .Some(kids) {
+            let sorted_kids: Vec<LamportId> = Vec.with_capacity(kids.len())
+            for j in 0..kids.len() {
+                sorted_kids.push(kids[j].clone())
+            }
+            sorted_kids.sort_by { a, b => a.cmp(b) }
+            for k in sorted_kids {
+                stack.push(k.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn rga_nodes_sorted<T: std.Clone + Storable>(m: Map<LamportId, RgaNode<T>>) -> Vec<RgaNode<T>> {
+    let out = m.values()
+    out.sort_by { a, b => a.id.cmp(b.id) }
+    out
+}
+
+priv fn rga_ids_sorted(s: Set<LamportId>) -> Vec<LamportId> {
+    let ds = s.items_view()
+    let out: Vec<LamportId> = Vec.with_capacity(ds.len())
+    for i in 0..ds.len() {
+        out.push(ds[i].clone())
+    }
+    out.sort_by { a, b => a.cmp(b) }
+    out
+}

@@ -1,0 +1,103 @@
+/// Unit and edge-case tests for [[OrSet]] and [[OrSetDelta]].
+namespace crdt
+
+test "OrSet add, remove, re-add, and sorted queries" {
+    let s = OrSet.new<str>()
+    assert s.is_empty()
+    assert s.len() == 0
+    assert !s.contains("apple")
+
+    // Removing absent element is a no-op with an empty delta.
+    let noop = s.remove("apple")
+    assert noop.is_empty()
+
+    let _ = s.add("banana", Dot.new("a", 1)?)?
+    let _ = s.add("apple", Dot.new("a", 2)?)?
+    assert s.len() == 2
+    assert s.contains("apple")
+    assert s.values() == ["apple", "banana"]
+
+    // Remove apple, then re-add with a fresh dot.
+    let rm = s.remove("apple")
+    assert !rm.is_empty()
+    assert !s.contains("apple")
+    assert s.tombstone_count() == 1
+
+    let _ = s.add("apple", Dot.new("a", 3)?)?
+    assert s.contains("apple")
+    assert s.len() == 2
+    assert s.tombstone_count() == 1
+}
+
+test "OrSet concurrent remove and add follows add-wins semantics" {
+    let a = OrSet.new<str>()
+    let b = OrSet.new<str>()
+
+    let add1 = a.add("k", Dot.new("a", 1)?)?
+    b.merge_delta(add1)
+    assert a.contains("k") && b.contains("k")
+
+    // A removes observed dot (a,1); B concurrently re-adds with fresh dot (b,1).
+    let rm_a = a.remove("k")
+    let add_b = b.add("k", Dot.new("b", 1)?)?
+
+    a.merge_delta(add_b)
+    b.merge_delta(rm_a)
+
+    assert a == b
+    assert a.contains("k")
+    assert a.tombstone_count() == 1
+}
+
+test "OrSet non-causal out-of-order delta delivery converges" {
+    let origin = OrSet.new<str>()
+    let d_add = origin.add("item", Dot.new("a", 1)?)?
+    let d_rm = origin.remove("item")
+
+    // Peer receives tombstone BEFORE the add delta!
+    let peer = OrSet.new<str>()
+    peer.merge_delta(d_rm)
+    assert !peer.contains("item")
+    peer.merge_delta(d_add)
+    assert !peer.contains("item")
+    assert peer == origin
+}
+
+test "OrSet partial observation remove leaves unseen concurrent dot alive" {
+    let a = OrSet.new<str>()
+    let b = OrSet.new<str>()
+    let d1 = a.add("x", Dot.new("a", 1)?)?
+    let d2 = b.add("x", Dot.new("b", 1)?)?
+
+    // A removes "x" having only observed (a,1).
+    let rm_a = a.remove("x")
+
+    let merged = OrSet.joined(a, b)
+    assert merged.contains("x")
+
+    // Composed deltas match full merge.
+    let from_deltas = OrSet.new<str>()
+    from_deltas.merge_delta(OrSetDelta.joined(OrSetDelta.joined(d1, d2), rm_a))
+    assert from_deltas == merged
+}
+
+test "OrSet snapshot normalization and typed validation errors" {
+    let dot1 = Dot.new("a", 1)?
+    let dot2 = Dot.new("a", 2)?
+    // dot1 appears in both live entries and tombstones -> must be normalized out of live entries.
+    let s = OrSet.from_snapshot<str>(
+        [OrSetEntry { value: "x", dots: [dot1.clone(), dot2.clone()] }],
+        [dot1.clone()],
+    )?
+    assert s.contains("x")
+    assert s.to_entries() == [OrSetEntry { value: "x", dots: [dot2.clone()] }]
+    assert s.to_tombstones() == [dot1.clone()]
+
+    // Reusing an already-live or already-tombstoned dot fails with DuplicateDot.
+    assert (try s.add("y", dot2.clone())) == .Err(Error.DuplicateDot { dot: dot2 })
+    assert (try s.add("y", dot1.clone())) == .Err(Error.DuplicateDot { dot: dot1 })
+
+    // Invalid dot fields fail cleanly.
+    assert (try Dot.new("", 1)) == .Err(Error.EmptyReplica)
+    assert (try Dot.new("a", 0)) == .Err(Error.ZeroClock)
+}

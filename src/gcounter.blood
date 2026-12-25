@@ -1,0 +1,262 @@
+/// State-based and delta-state grow-only counter (`GCounter`).
+///
+/// Each replica owns an independent non-negative slot `counts[replica]`. Local increments advance
+/// only the caller's slot and produce a minimal [[GCounterDelta]] containing just that updated
+/// entry. Merging two states or deltas takes the pointwise maximum per replica.
+namespace crdt
+
+/// A plain-data `(replica, count)` entry for serialization and inspection of a [[GCounter]].
+@derive(Eq, Ord, Hash, Show)
+pub struct GCounterEntry {
+    pub replica: str,
+    pub count: u64,
+}
+
+/// A state-based grow-only counter supporting full-state and delta-state replication.
+///
+/// Zero-valued replica slots are normalized out so that semantically identical counters always
+/// compare equal under `==`.
+@derive(Eq, Show)
+pub struct GCounter {
+    priv counts: Map<str, u64>,
+}
+
+/// A minimal delta produced by local [[GCounter]] increments.
+///
+/// Deltas themselves form a [[JoinSemilattice]] and may be composed with [[GCounterDelta.merge]]
+/// before shipping over the network.
+@derive(Eq, Show)
+pub struct GCounterDelta {
+    priv counts: Map<str, u64>,
+}
+
+/// Creates an empty grow-only counter (the bottom element of the semilattice, value `0`).
+pub fn GCounter.new() -> GCounter {
+    GCounter { counts: Map.new() }
+}
+
+/// Reconstructs a [[GCounter]] from plain-data `(replica, count)` entries.
+///
+/// Duplicate replicas in `entries` are merged via pointwise maximum; zero-count entries are
+/// omitted. Fails with [[Error.EmptyReplica]] if any entry has an empty replica identifier.
+pub fn GCounter.from_entries(entries: Vec<GCounterEntry>) -> GCounter fails { Error } {
+    let c = GCounter.new()
+    for e in entries {
+        validate_replica(e.replica)?
+        gcounter_merge_slot(mut c.counts, e.replica, e.count)
+    }
+    c
+}
+
+/// Returns all non-zero `(replica, count)` entries sorted deterministically by replica ID.
+pub fn GCounter.to_entries(c: GCounter) -> Vec<GCounterEntry> {
+    map_to_gcounter_entries(c.counts)
+}
+
+/// Returns `true` if no replica has a non-zero count.
+pub fn GCounter.is_empty(c: GCounter) -> bool {
+    c.counts.len() == 0
+}
+
+/// Returns the number of replicas with a non-zero count.
+pub fn GCounter.replica_count(c: GCounter) -> u64 {
+    c.counts.len()
+}
+
+/// Returns the current count recorded for `replica`, or `0` if absent.
+pub fn GCounter.replica_value(c: GCounter, replica: str) -> u64 {
+    c.counts.get_cloned(replica) ?? 0
+}
+
+/// Increments `replica`'s slot by `amount` and returns the corresponding minimal [[GCounterDelta]].
+///
+/// Fails with [[Error.EmptyReplica]] if `replica` is empty, or [[Error.Overflow]] if adding
+/// `amount` would overflow `u64`. Adding `0` leaves the counter unchanged and returns an empty
+/// delta.
+pub fn GCounter.increment(mut c: GCounter, replica: str, amount: u64) -> GCounterDelta fails { Error } {
+    validate_replica(replica)?
+    if amount == 0 {
+        return GCounterDelta.new()
+    }
+    let cur: u64 = c.replica_value(replica)
+    if amount > std.u64.MAX - cur {
+        fail Error.Overflow
+    }
+    let next: u64 = cur + amount
+    let updated = c.counts.modify(replica) { mut v => v = next }
+    if !updated {
+        c.counts.insert(replica.clone(), next)
+    }
+    let delta_map: Map<str, u64> = Map.new()
+    delta_map.insert(replica.clone(), next)
+    GCounterDelta { counts: delta_map }
+}
+
+/// Increments `replica`'s slot by `1` and returns the corresponding minimal [[GCounterDelta]].
+pub fn GCounter.inc(mut c: GCounter, replica: str) -> GCounterDelta fails { Error } {
+    c.increment(replica, 1)?
+}
+
+/// Returns the total counter value across all replicas, failing with [[Error.Overflow]] if the
+/// sum exceeds `u64.MAX`.
+pub fn GCounter.value(c: GCounter) -> u64 fails { Error } {
+    let vs = c.counts.values_view()
+    let total: u64 = 0
+    for i in 0..vs.len() {
+        let v: u64 = vs[i]
+        if v > std.u64.MAX - total {
+            fail Error.Overflow
+        }
+        total += v
+    }
+    total
+}
+
+/// Returns the total counter value across all replicas, saturating at `u64.MAX` on overflow.
+pub fn GCounter.value_saturating(c: GCounter) -> u64 {
+    let vs = c.counts.values_view()
+    let total: u64 = 0
+    for i in 0..vs.len() {
+        let v: u64 = vs[i]
+        if v > std.u64.MAX - total {
+            return std.u64.MAX
+        }
+        total += v
+    }
+    total
+}
+
+/// Merges `other` into `c` in place using pointwise maximum per replica.
+pub fn GCounter.merge(mut c: GCounter, other: GCounter) {
+    gcounter_merge_maps(mut c.counts, other.counts)
+}
+
+/// Merges a [[GCounterDelta]] into `c` in place using pointwise maximum per replica.
+pub fn GCounter.merge_delta(mut c: GCounter, delta: GCounterDelta) {
+    gcounter_merge_maps(mut c.counts, delta.counts)
+}
+
+/// Returns a new [[GCounter]] equal to the join (pointwise maximum) of `a` and `b`.
+pub fn GCounter.joined(a: GCounter, b: GCounter) -> GCounter {
+    let out = a.clone()
+    out.merge(b)
+    out
+}
+
+/// Returns `true` iff `a <= b` in the semilattice partial order (for every replica `r`,
+/// `a[r] <= b[r]`).
+pub fn GCounter.leq(a: GCounter, b: GCounter) -> bool {
+    gcounter_maps_leq(a.counts, b.counts)
+}
+
+/// Converts this full counter state into a [[GCounterDelta]] suitable for syncing a lagging peer.
+pub fn GCounter.to_delta(c: GCounter) -> GCounterDelta {
+    GCounterDelta { counts: c.counts.clone() }
+}
+
+impl JoinSemilattice for GCounter {
+    fn join(a: Self, b: Self) -> Self {
+        GCounter.joined(a, b)
+    }
+
+    fn leq(a: Self, b: Self) -> bool {
+        GCounter.leq(a, b)
+    }
+}
+
+/// Creates an empty [[GCounterDelta]] (identity element for delta composition).
+pub fn GCounterDelta.new() -> GCounterDelta {
+    GCounterDelta { counts: Map.new() }
+}
+
+/// Reconstructs a [[GCounterDelta]] from plain-data `(replica, count)` entries.
+pub fn GCounterDelta.from_entries(entries: Vec<GCounterEntry>) -> GCounterDelta fails { Error } {
+    let c = GCounter.from_entries(entries)?
+    GCounterDelta { counts: c.counts }
+}
+
+/// Returns all non-zero `(replica, count)` entries in this delta, sorted by replica ID.
+pub fn GCounterDelta.to_entries(d: GCounterDelta) -> Vec<GCounterEntry> {
+    map_to_gcounter_entries(d.counts)
+}
+
+/// Returns `true` if this delta carries no updates.
+pub fn GCounterDelta.is_empty(d: GCounterDelta) -> bool {
+    d.counts.len() == 0
+}
+
+/// Composes `other` into `d` in place via pointwise maximum.
+pub fn GCounterDelta.merge(mut d: GCounterDelta, other: GCounterDelta) {
+    gcounter_merge_maps(mut d.counts, other.counts)
+}
+
+/// Returns the join of two [[GCounterDelta]] values.
+pub fn GCounterDelta.joined(a: GCounterDelta, b: GCounterDelta) -> GCounterDelta {
+    let out = a.clone()
+    out.merge(b)
+    out
+}
+
+/// Returns `true` iff `a <= b` in the delta semilattice order.
+pub fn GCounterDelta.leq(a: GCounterDelta, b: GCounterDelta) -> bool {
+    gcounter_maps_leq(a.counts, b.counts)
+}
+
+impl JoinSemilattice for GCounterDelta {
+    fn join(a: Self, b: Self) -> Self {
+        GCounterDelta.joined(a, b)
+    }
+
+    fn leq(a: Self, b: Self) -> bool {
+        GCounterDelta.leq(a, b)
+    }
+}
+
+priv fn gcounter_merge_slot(mut dst: Map<str, u64>, replica: str, val: u64) {
+    if val == 0 {
+        return
+    }
+    let updated = dst.modify(replica) { mut cur =>
+        if val > cur {
+            cur = val
+        }
+    }
+    if !updated {
+        dst.insert(replica.clone(), val)
+    }
+}
+
+priv fn gcounter_merge_maps(mut dst: Map<str, u64>, src: Map<str, u64>) {
+    let ks = src.keys_view()
+    let vs = src.values_view()
+    for i in 0..ks.len() {
+        gcounter_merge_slot(mut dst, ks[i], vs[i])
+    }
+}
+
+priv fn gcounter_maps_leq(a: Map<str, u64>, b: Map<str, u64>) -> bool {
+    let ks = a.keys_view()
+    let vs = a.values_view()
+    for i in 0..ks.len() {
+        let av: u64 = vs[i]
+        if av == 0 { continue }
+        let bv: u64 = b.get_cloned(ks[i]) ?? 0
+        if av > bv {
+            return false
+        }
+    }
+    true
+}
+
+priv fn map_to_gcounter_entries(m: Map<str, u64>) -> Vec<GCounterEntry> {
+    let ks = m.keys_view()
+    let vs = m.values_view()
+    let out: Vec<GCounterEntry> = Vec.with_capacity(ks.len())
+    for i in 0..ks.len() {
+        if vs[i] > 0 {
+            out.push(GCounterEntry { replica: ks[i].clone(), count: vs[i] })
+        }
+    }
+    out.sort_by { a, b => a.replica.cmp(b.replica) }
+    out
+}
